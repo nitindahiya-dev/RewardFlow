@@ -23,8 +23,11 @@
     "vite-plugin-pwa": "^1.2.0"
   },
   "scripts": {
-    "dev": "node init && vite",
-    "build": "node init && vite build",
+    "dev": "vite --host 127.0.0.1",
+    "build": "vite build",
     "preview": "vite preview"
+  },
+  "allowScripts": {
+    "esbuild@0.21.5": true
   }
 }

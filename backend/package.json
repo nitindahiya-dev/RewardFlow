@@ -4,10 +4,10 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "dev": "node init && nodemon src/server.ts",
+    "dev": "ts-node src/server.ts",
     "prebuild": "npx prisma generate",
-    "build": "node init && tsc",
-    "start": "node init && node dist/server.js"
+    "build": "tsc",
+    "start": "node dist/server.js"
   },
   "keywords": [],
   "author": "",
@@ -39,5 +39,11 @@
   "devDependencies": {
     "nodemon": "^3.1.11",
     "ts-node": "^10.9.2"
+  },
+  "allowScripts": {
+    "@prisma/engines@7.1.0": true,
+    "bcrypt@6.0.0": true,
+    "prisma@7.1.0": true,
+    "@prisma/client@7.1.0": true
   }
 }
