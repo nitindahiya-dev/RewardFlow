@@ -14,6 +14,85 @@ import { generateToken } from './utils/jwt';
 
 dotenv.config();
 
+// ---------------------------------------------------------------------------
+// RewardFlow TaskManager escrow verification (read-only; no server private key)
+// ---------------------------------------------------------------------------
+const TASK_MANAGER_VERIFICATION_ABI = [
+  "function tasks(uint256 taskId) view returns (uint256 id,address creator,address assignee,uint256 rewardAmount,uint256 platformFeeAmount,uint256 workerRewardAmount,uint256 feeBps,address feeRecipient,uint8 status,uint256 createdAt,uint256 dueDate,address rewardToken,bool badgeMinted,bool rewardReleased)",
+  "event TaskCreated(uint256 indexed taskId,address indexed creator,uint256 rewardAmount,bool isOpenForClaiming)",
+  "event TaskRewardEscrowed(uint256 indexed taskId,address indexed token,uint256 grossAmount,uint256 workerAmount,uint256 platformFee,uint256 feeBps,address indexed feeRecipient)",
+  "event TaskClaimed(uint256 indexed taskId,address indexed assignee)",
+  "event TaskCompleted(uint256 indexed taskId,address indexed assignee,uint256 rewardAmount,uint256 badgeTokenId)",
+  "event RewardDistributed(uint256 indexed taskId,address indexed assignee,address indexed feeRecipient,address token,uint256 grossAmount,uint256 workerAmount,uint256 platformFee)",
+  "event TaskCancelled(uint256 indexed taskId,address indexed creator)",
+  "event TaskRefunded(uint256 indexed taskId,address indexed creator,uint256 amount)"
+];
+
+function getTaskManagerReadContract() {
+  const rpcUrl = process.env.SEPOLIA_RPC_URL || process.env.RPC_URL;
+  const contractAddress = process.env.TASK_MANAGER_CONTRACT_ADDRESS;
+  if (!rpcUrl || !contractAddress || !ethers.isAddress(contractAddress)) {
+    throw new Error('TaskManager read configuration is missing. Set SEPOLIA_RPC_URL and TASK_MANAGER_CONTRACT_ADDRESS.');
+  }
+  const provider = new ethers.JsonRpcProvider(rpcUrl);
+  const contract = new ethers.Contract(contractAddress, TASK_MANAGER_VERIFICATION_ABI, provider);
+  return { provider, contract, contractAddress: ethers.getAddress(contractAddress) };
+}
+
+function findTaskManagerEvent(receipt: any, eventName: string, taskId: string | number | bigint, contractAddress: string) {
+  const iface = new ethers.Interface(TASK_MANAGER_VERIFICATION_ABI);
+  const expectedTaskId = BigInt(taskId).toString();
+  for (const log of receipt.logs || []) {
+    if (!log.address || log.address.toLowerCase() !== contractAddress.toLowerCase()) continue;
+    try {
+      const parsed = iface.parseLog({ topics: [...log.topics], data: log.data });
+      if (parsed?.name === eventName && parsed.args[0].toString() === expectedTaskId) return parsed;
+    } catch {
+      // Ignore logs that are not one of the TaskManager events.
+    }
+  }
+  return null;
+}
+
+async function verifyTaskManagerTransaction(
+  transactionHash: string,
+  eventName: string,
+  taskId: string | number | bigint,
+  expectedWalletAddress: string
+) {
+  if (!transactionHash || typeof transactionHash !== 'string') {
+    throw new Error('A successful wallet-signed blockchain transaction hash is required.');
+  }
+  if (!ethers.isAddress(expectedWalletAddress)) {
+    throw new Error('The account does not have a valid linked wallet address.');
+  }
+  const { provider, contract, contractAddress } = getTaskManagerReadContract();
+  const [transaction, receipt] = await Promise.all([
+    provider.getTransaction(transactionHash),
+    provider.getTransactionReceipt(transactionHash),
+  ]);
+  if (!transaction || !receipt || receipt.status !== 1) {
+    throw new Error('Blockchain transaction was not found or did not succeed.');
+  }
+  if (!transaction.to || transaction.to.toLowerCase() !== contractAddress.toLowerCase()) {
+    throw new Error('Transaction was not sent to the configured TaskManager contract.');
+  }
+  if (transaction.from.toLowerCase() !== expectedWalletAddress.toLowerCase()) {
+    throw new Error('The transaction signer does not match the linked wallet for this account.');
+  }
+  const event = findTaskManagerEvent(receipt, eventName, taskId, contractAddress);
+  if (!event) {
+    throw new Error(`Transaction does not contain the expected ${eventName} event for task ${taskId}.`);
+  }
+  const chainTask = await contract.tasks(BigInt(taskId));
+  return { transaction, receipt, event, chainTask, contractAddress };
+}
+
+function normalizeWalletAddress(address: string) {
+  return ethers.getAddress(address).toLowerCase();
+}
+
+
 const app = express();
 const PORT = process.env.PORT || 5000;
 
@@ -883,67 +962,53 @@ app.get('/api/tasks/search', async (req: Request, res: Response) => {
 // POST /api/tasks - Create a new task
 app.post('/api/tasks', async (req: Request, res: Response) => {
   try {
-    const { 
-      title, 
-      description, 
-      userId, 
-      dueDate,
-      priority,
-      assignee,
-      tags,
-      attachments,
-      hasWeb3Reward,
-      rewardAmount,
-      rewardToken,
-      transactionHash,
-      blockchainTaskId
+    const {
+      title, description, userId, dueDate, priority, assignee, tags,
+      attachments, hasWeb3Reward, rewardAmount, rewardToken,
+      transactionHash, blockchainTaskId
     } = req.body;
 
-    // If Web3 reward is enabled, blockchain data should be provided by frontend
-    // Frontend creates task on blockchain first, then sends data to backend
-
-    // Validation
     if (!title || !userId) {
       return res.status(400).json({ error: 'Title and user ID are required' });
     }
-
-    // Validate priority if provided
     if (priority && !['Low', 'Medium', 'High'].includes(priority)) {
       return res.status(400).json({ error: 'Priority must be Low, Medium, or High' });
     }
 
-    // Verify user exists
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-    });
+    const user = await prisma.user.findUnique({ where: { id: userId } });
+    if (!user) return res.status(404).json({ error: 'User not found' });
 
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' });
-    }
+    const finalHasWeb3Reward = typeof hasWeb3Reward === 'string'
+      ? hasWeb3Reward === 'true' || hasWeb3Reward === '1'
+      : Boolean(hasWeb3Reward);
 
-    // Convert hasWeb3Reward to boolean (handle string "true"/"1" or boolean)
-    let finalHasWeb3Reward = false;
-    if (hasWeb3Reward !== undefined && hasWeb3Reward !== null) {
-      if (typeof hasWeb3Reward === 'string') {
-        finalHasWeb3Reward = hasWeb3Reward === 'true' || hasWeb3Reward === '1';
-      } else {
-        finalHasWeb3Reward = Boolean(hasWeb3Reward);
-      }
-    }
-    
-    // If Web3 reward is enabled, validate blockchain data
-    // Note: Frontend creates task on blockchain first, then sends data here
-    // If Web3 reward is enabled but blockchain data is missing, disable Web3 reward
     if (finalHasWeb3Reward) {
       if (!transactionHash || !blockchainTaskId || !rewardAmount) {
-        // If Web3 reward was requested but blockchain creation failed,
-        // create task without Web3 reward instead of failing
-        console.warn('Web3 reward requested but blockchain data missing. Creating task without Web3 reward.');
-        finalHasWeb3Reward = false;
+        return res.status(400).json({ error: 'Web3 tasks require a transaction hash, blockchain task ID, and reward amount.' });
+      }
+      if (!user.walletAddress) {
+        return res.status(400).json({ error: 'Link a wallet to your account before creating an escrow task.' });
+      }
+
+      const verified = await verifyTaskManagerTransaction(
+        transactionHash, 'TaskCreated', blockchainTaskId, user.walletAddress
+      );
+      const taskCreator = normalizeWalletAddress(String(verified.event.args[1]));
+      const storedCreator = normalizeWalletAddress(String(user.walletAddress));
+      if (taskCreator !== storedCreator || normalizeWalletAddress(String(verified.chainTask[1])) !== storedCreator) {
+        return res.status(403).json({ error: 'The on-chain task creator does not match your account wallet.' });
+      }
+      const escrowEvent = findTaskManagerEvent(
+        verified.receipt, 'TaskRewardEscrowed', blockchainTaskId, verified.contractAddress
+      );
+      if (!escrowEvent) {
+        return res.status(400).json({ error: 'TaskCreated was found, but the escrow deposit event is missing.' });
+      }
+      if (![0, 1].includes(Number(verified.chainTask[8]))) {
+        return res.status(400).json({ error: 'The newly created on-chain task is not in an active state.' });
       }
     }
 
-    // Create task
     const task = await prisma.task.create({
       data: {
         title,
@@ -955,28 +1020,19 @@ app.post('/api/tasks', async (req: Request, res: Response) => {
         ...(assignee && { assignee }),
         ...(tags && Array.isArray(tags) && { tags }),
         ...(attachments && Array.isArray(attachments) && { attachments }),
-        ...(finalHasWeb3Reward !== undefined && { hasWeb3Reward: finalHasWeb3Reward }),
-        ...(blockchainTaskId && finalHasWeb3Reward && { blockchainTaskId }),
+        hasWeb3Reward: finalHasWeb3Reward,
+        ...(blockchainTaskId && finalHasWeb3Reward && { blockchainTaskId: String(blockchainTaskId) }),
         ...(rewardAmount && finalHasWeb3Reward && { rewardAmount }),
         ...(rewardToken && finalHasWeb3Reward && { rewardToken }),
         ...(transactionHash && finalHasWeb3Reward && { transactionHash }),
       },
     });
 
-    // TODO: If assignee is provided, send notification
-    
-    // Emit WebSocket event: task:created
-    io.emit('task:created', {
-      task: {
-        ...task,
-        createdBy: userId,
-      }
-    });
-
+    io.emit('task:created', { task: { ...task, createdBy: userId } });
     res.status(201).json(task);
   } catch (error: any) {
     console.error('Create task error:', error);
-    res.status(500).json({ error: 'Internal server error' });
+    res.status(400).json({ error: error.message || 'Could not verify/create task' });
   }
 });
 
@@ -1070,197 +1126,106 @@ app.put('/api/tasks/:id', async (req: Request, res: Response) => {
 app.post('/api/tasks/:id/claim', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const { userId, transactionHash } = req.body; // User claiming the task
+    const { userId, transactionHash } = req.body;
+    if (!userId) return res.status(400).json({ error: 'User ID is required' });
 
-    if (!userId) {
-      return res.status(400).json({ error: 'User ID is required' });
-    }
-
-    // Check if task exists
-    const existingTask = await prisma.task.findUnique({
-      where: { id },
-      include: { user: true },
-    });
-
-    if (!existingTask) {
-      return res.status(404).json({ error: 'Task not found' });
-    }
-
-    // CHECK: Task already completed?
-    if (existingTask.completed) {
-      return res.status(400).json({ error: 'Cannot claim a completed task' });
-    }
-
-    // CHECK: Task already assigned?
+    const existingTask = await prisma.task.findUnique({ where: { id }, include: { user: true } });
+    if (!existingTask) return res.status(404).json({ error: 'Task not found' });
+    if (existingTask.completed) return res.status(400).json({ error: 'Cannot claim a completed task' });
     if (existingTask.assignee && existingTask.assignee !== userId) {
       return res.status(400).json({ error: 'Task is already assigned to another user' });
     }
 
-    // Verify user exists
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-    });
+    const user = await prisma.user.findUnique({ where: { id: userId } });
+    if (!user) return res.status(404).json({ error: 'User not found' });
 
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' });
+    if (existingTask.hasWeb3Reward) {
+      if (!existingTask.blockchainTaskId || !transactionHash) {
+        return res.status(400).json({ error: 'A wallet-signed claim transaction is required for Web3 tasks.' });
+      }
+      if (!user.walletAddress) return res.status(400).json({ error: 'Link a wallet before claiming a Web3 task.' });
+
+      const verified = await verifyTaskManagerTransaction(
+        transactionHash, 'TaskClaimed', existingTask.blockchainTaskId, user.walletAddress
+      );
+      const eventAssignee = normalizeWalletAddress(String(verified.event.args[1]));
+      const chainAssignee = normalizeWalletAddress(String(verified.chainTask[2]));
+      if (eventAssignee !== normalizeWalletAddress(user.walletAddress) || chainAssignee !== eventAssignee || Number(verified.chainTask[8]) !== 1) {
+        return res.status(400).json({ error: 'On-chain task claim does not match the claiming account.' });
+      }
     }
 
-    // If Web3 reward and transactionHash provided, verify on blockchain
-    if (existingTask.hasWeb3Reward && transactionHash) {
-      // Store transaction hash for verification
-      // In production, you might want to verify the transaction on-chain
-    }
-
-    // Update task: assign to user
     const task = await prisma.task.update({
       where: { id },
-      data: {
-        assignee: userId,
-        ...(transactionHash && { transactionHash }),
-      },
+      data: { assignee: userId, ...(transactionHash && { transactionHash }) },
     });
-
-    // TODO: Send notification to task creator
-    
-    // Emit WebSocket event: task:claimed
-    io.to(`task:${id}`).emit('task:claimed', {
-      task: {
-        ...task,
-        claimedBy: userId,
-      }
-    });
-
+    io.to(`task:${id}`).emit('task:claimed', { task: { ...task, claimedBy: userId } });
     res.status(200).json(task);
   } catch (error: any) {
     console.error('Claim task error:', error);
-    res.status(500).json({ error: error.message || 'Internal server error' });
+    res.status(400).json({ error: error.message || 'Could not verify task claim' });
   }
 });
 
-// PATCH /api/tasks/:id/complete - Complete a task (with Web3 rewards)
+// PATCH /api/tasks/:id/complete - Complete a task
 app.patch('/api/tasks/:id/complete', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const { userId, transactionHash, badgeTokenId } = req.body; // User completing the task
+    const { userId, transactionHash } = req.body;
+    if (!userId) return res.status(400).json({ error: 'User ID is required' });
 
-    // Check if task exists
-    const existingTask = await prisma.task.findUnique({
-      where: { id },
-      include: { user: true },
-    });
+    const existingTask = await prisma.task.findUnique({ where: { id }, include: { user: true } });
+    if (!existingTask) return res.status(404).json({ error: 'Task not found' });
+    if (existingTask.completed) return res.status(409).json({ error: 'Task is already completed.' });
 
-    if (!existingTask) {
-      return res.status(404).json({ error: 'Task not found' });
-    }
+    let completionTxHash: string | null = null;
+    let finalBadgeTokenId: string | null = null;
 
-    // CHECK: Task already completed?
-    if (existingTask.completed) {
-      // Uncomplete task - different flow
-      const task = await prisma.task.update({
-        where: { id },
-        data: {
-          completed: false,
-          completedAt: null,
-        },
-      });
-      return res.status(200).json(task);
-    }
-
-    // Record completion timestamp
-    const completedAt = new Date();
-
-    // If transactionHash provided from frontend (Web3 completion), use it
-    // Otherwise, try to complete on blockchain from backend
-    let completionTxHash: string | null = transactionHash || null;
-    let finalBadgeTokenId: string | null = badgeTokenId || null;
-
-    // If Web3 reward and not already completed via frontend, complete on blockchain
-    if (existingTask.hasWeb3Reward && existingTask.blockchainTaskId && !completionTxHash) {
-      try {
-        // Connect to blockchain
-        const rpcUrl = process.env.SEPOLIA_RPC_URL;
-        const privateKey = process.env.PRIVATE_KEY;
-        
-        if (!rpcUrl || !privateKey) {
-          console.warn('Web3 RPC URL or private key not configured. Skipping blockchain completion.');
-        } else {
-          const provider = new ethers.JsonRpcProvider(rpcUrl);
-          const wallet = new ethers.Wallet(privateKey, provider);
-          
-          const taskManagerAddress = process.env.TASK_MANAGER_CONTRACT_ADDRESS;
-          const taskBadgeAddress = process.env.TASK_BADGE_CONTRACT_ADDRESS;
-          
-          if (taskManagerAddress) {
-            // Load TaskManager ABI (minimal for completeTask)
-            const taskManagerABI = [
-              "function completeTask(uint256 taskId) external nonReentrant",
-              "event TaskCompleted(uint256 indexed taskId, address indexed assignee, uint256 rewardAmount)"
-            ];
-            const taskManager = new ethers.Contract(taskManagerAddress, taskManagerABI, wallet);
-            
-            // Complete task on blockchain (releases escrow payment and mints badge automatically)
-            const taskId = BigInt(existingTask.blockchainTaskId);
-            const tx = await taskManager.completeTask(taskId);
-            completionTxHash = tx.hash;
-            const receipt = await tx.wait();
-            
-            console.log(`Task ${id} completed on blockchain. Transaction: ${completionTxHash}`);
-            
-            // Extract badge token ID from TaskCompleted event
-            const taskCompletedEvent = receipt.logs.find((log: any) => {
-              try {
-                const iface = new ethers.Interface([
-                  "event TaskCompleted(uint256 indexed taskId, address indexed assignee, uint256 rewardAmount, uint256 badgeTokenId)"
-                ]);
-                const parsed = iface.parseLog(log);
-                return parsed?.name === "TaskCompleted";
-              } catch {
-                return false;
-              }
-            });
-            
-            if (taskCompletedEvent) {
-              const iface = new ethers.Interface([
-                "event TaskCompleted(uint256 indexed taskId, address indexed assignee, uint256 rewardAmount, uint256 badgeTokenId)"
-              ]);
-              const parsed = iface.parseLog(taskCompletedEvent);
-              finalBadgeTokenId = parsed?.args[3]?.toString() || null;
-            }
-            
-            // Note: Badge minting is handled automatically by TaskManager contract
-            // No need to manually call TaskBadge.mintBadge() here
-          }
-        }
-      } catch (blockchainError: any) {
-        console.error('Blockchain completion error:', blockchainError);
-        // Continue with database update even if blockchain fails
-        // In production, you might want to handle this differently
+    if (existingTask.hasWeb3Reward) {
+      if (!existingTask.blockchainTaskId || !transactionHash) {
+        return res.status(400).json({ error: 'A wallet-signed completion transaction is required for Web3 tasks.' });
       }
+      if (existingTask.assignee !== userId) {
+        return res.status(403).json({ error: 'Only the assigned account can complete this task.' });
+      }
+      const user = await prisma.user.findUnique({ where: { id: userId } });
+      if (!user?.walletAddress) return res.status(400).json({ error: 'The completing account must have a linked wallet.' });
+
+      const verified = await verifyTaskManagerTransaction(
+        transactionHash, 'TaskCompleted', existingTask.blockchainTaskId, user.walletAddress
+      );
+      const eventAssignee = normalizeWalletAddress(String(verified.event.args[1]));
+      const chainAssignee = normalizeWalletAddress(String(verified.chainTask[2]));
+      if (eventAssignee !== normalizeWalletAddress(user.walletAddress) || chainAssignee !== eventAssignee) {
+        return res.status(400).json({ error: 'Completion was not signed by the on-chain task assignee.' });
+      }
+      if (Number(verified.chainTask[8]) !== 2 || verified.chainTask[13] !== true) {
+        return res.status(400).json({ error: 'On-chain escrow is not in the completed/released state.' });
+      }
+      const distributionEvent = findTaskManagerEvent(
+        verified.receipt, 'RewardDistributed', existingTask.blockchainTaskId, verified.contractAddress
+      );
+      if (!distributionEvent || normalizeWalletAddress(String(distributionEvent.args[1])) !== eventAssignee) {
+        return res.status(400).json({ error: 'Reward distribution event is missing or does not match the assignee.' });
+      }
+      completionTxHash = transactionHash;
+      finalBadgeTokenId = verified.event.args[3]?.toString() || null;
     }
 
-    // Update task status
+    const completedAt = new Date();
     const task = await prisma.task.update({
       where: { id },
       data: {
         completed: true,
-        completedAt: completedAt,
+        completedAt,
         ...(completionTxHash && { transactionHash: completionTxHash }),
         ...(finalBadgeTokenId && { badgeTokenId: finalBadgeTokenId }),
       },
     });
 
-    // Calculate completion stats
-    const totalTasks = await prisma.task.count({
-      where: { userId: existingTask.userId },
-    });
-    const completedTasks = await prisma.task.count({
-      where: { 
-        userId: existingTask.userId,
-        completed: true,
-      },
-    });
+    const totalTasks = await prisma.task.count({ where: { userId: existingTask.userId } });
+    const completedTasks = await prisma.task.count({ where: { userId: existingTask.userId, completed: true } });
     const completionRate = totalTasks > 0 ? (completedTasks / totalTasks) * 100 : 0;
-
     const responseData = {
       ...task,
       stats: {
@@ -1273,49 +1238,34 @@ app.patch('/api/tasks/:id/complete', async (req: Request, res: Response) => {
       badgeTokenId: finalBadgeTokenId,
     };
 
-    // Emit WebSocket event: task:completed
-    io.to(`task:${id}`).emit('task:completed', {
-      task: responseData,
-      completedBy: userId,
-    });
-
+    io.to(`task:${id}`).emit('task:completed', { task: responseData, completedBy: userId });
     res.status(200).json(responseData);
   } catch (error: any) {
     console.error('Complete task error:', error);
-    res.status(500).json({ error: error.message || 'Internal server error' });
+    res.status(400).json({ error: error.message || 'Could not verify task completion' });
   }
 });
 
-// PATCH /api/tasks/:id/toggle - Toggle task completion (backward compatibility)
+// PATCH /api/tasks/:id/toggle - Toggle completion for non-Web3 tasks only
 app.patch('/api/tasks/:id/toggle', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
+    const existingTask = await prisma.task.findUnique({ where: { id } });
+    if (!existingTask) return res.status(404).json({ error: 'Task not found' });
 
-    // Check if task exists
-    const existingTask = await prisma.task.findUnique({
-      where: { id },
-    });
-
-    if (!existingTask) {
-      return res.status(404).json({ error: 'Task not found' });
-    }
-
-    // If completing, use the complete endpoint logic
     if (!existingTask.completed) {
-      // Forward to complete endpoint
       req.body.userId = req.body.userId || existingTask.userId;
       return app._router.handle({ ...req, url: `/api/tasks/${id}/complete`, method: 'PATCH' }, res);
     }
 
-    // Toggle completion (uncomplete)
+    if (existingTask.hasWeb3Reward) {
+      return res.status(409).json({ error: 'A completed Web3 escrow task cannot be uncompleted or have its payout reversed.' });
+    }
+
     const task = await prisma.task.update({
       where: { id },
-      data: {
-        completed: false,
-        completedAt: null,
-      },
+      data: { completed: false, completedAt: null },
     });
-
     res.status(200).json(task);
   } catch (error: any) {
     console.error('Toggle task error:', error);
@@ -1327,100 +1277,49 @@ app.patch('/api/tasks/:id/toggle', async (req: Request, res: Response) => {
 app.delete('/api/tasks/:id', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const { userId } = req.body; // User deleting the task
+    const { userId } = req.body;
+    if (!userId) return res.status(400).json({ error: 'User ID is required' });
 
-    // Check if task exists
     const existingTask = await prisma.task.findUnique({
       where: { id },
       include: { user: true },
     });
+    if (!existingTask) return res.status(404).json({ error: 'Task not found' });
 
-    if (!existingTask) {
-      return res.status(404).json({ error: 'Task not found' });
-    }
-
-    // Validate permission - task creator OR assignee can delete
-    if (!userId || (existingTask.userId !== userId && existingTask.assignee !== userId)) {
-      return res.status(403).json({ error: 'You do not have permission to delete this task' });
-    }
-
-    // If Web3 escrow: Refund to creator
     let refundTxHash: string | null = null;
-    if (existingTask.hasWeb3Reward && existingTask.blockchainTaskId && !existingTask.completed) {
-      try {
-        // Connect to blockchain
-        const rpcUrl = process.env.SEPOLIA_RPC_URL;
-        const privateKey = process.env.PRIVATE_KEY;
-        
-        if (!rpcUrl || !privateKey) {
-          console.warn('Web3 RPC URL or private key not configured. Skipping blockchain refund.');
-        } else {
-          const provider = new ethers.JsonRpcProvider(rpcUrl);
-          const wallet = new ethers.Wallet(privateKey, provider);
-          
-          const taskManagerAddress = process.env.TASK_MANAGER_CONTRACT_ADDRESS;
-          
-          if (taskManagerAddress) {
-            // Load TaskManager ABI (minimal for cancelTask)
-            const taskManagerABI = [
-              "function cancelTask(uint256 taskId) external nonReentrant",
-              "event TaskCancelled(uint256 indexed taskId, address indexed creator)"
-            ];
-            const taskManager = new ethers.Contract(taskManagerAddress, taskManagerABI, wallet);
-            
-            // Cancel task on blockchain (refunds escrow payment to creator)
-            const taskId = BigInt(existingTask.blockchainTaskId);
-            const tx = await taskManager.cancelTask(taskId);
-            refundTxHash = tx.hash;
-            await tx.wait();
-            
-            console.log(`Task ${id} cancelled on blockchain. Refund transaction: ${refundTxHash}`);
-          }
-        }
-      } catch (blockchainError: any) {
-        console.error('Blockchain refund error:', blockchainError);
-        // Continue with database deletion even if blockchain refund fails
-        // In production, you might want to handle this differently
+    if (existingTask.hasWeb3Reward && existingTask.blockchainTaskId) {
+      // The API only verifies final on-chain state. The creator signs cancelTask
+      // or refundExpiredTask in the frontend wallet before calling this route.
+      if (existingTask.userId !== userId) {
+        return res.status(403).json({ error: 'Only the task creator can remove an escrow task.' });
       }
+      const creatorWallet = existingTask.user?.walletAddress;
+      if (!creatorWallet) return res.status(400).json({ error: 'The creator account has no linked wallet.' });
+
+      const { contract } = getTaskManagerReadContract();
+      const chainTask = await contract.tasks(BigInt(existingTask.blockchainTaskId));
+      if (normalizeWalletAddress(String(chainTask[1])) !== normalizeWalletAddress(String(creatorWallet))) {
+        return res.status(403).json({ error: 'The on-chain task creator does not match this account.' });
+      }
+      if (Number(chainTask[8]) !== 3 || chainTask[13] !== true) {
+        return res.status(409).json({
+          error: 'Escrow has not been refunded yet. Connect the creator wallet and cancel an open task or refund it after its deadline first.',
+        });
+      }
+    } else if (existingTask.userId !== userId && existingTask.assignee !== userId) {
+      return res.status(403).json({ error: 'You do not have permission to delete this task.' });
     }
 
-    // Delete attachments (S3/IPFS) - Placeholder
     if (existingTask.attachments && existingTask.attachments.length > 0) {
       console.log(`Deleting ${existingTask.attachments.length} attachments for task ${id}`);
-      // TODO: Implement S3/IPFS deletion
-      // Example:
-      // for (const attachmentUrl of existingTask.attachments) {
-      //   await deleteFromS3(attachmentUrl);
-      //   // or await deleteFromIPFS(attachmentUrl);
-      // }
     }
 
-    // Delete related notifications - Placeholder
-    console.log(`Deleting notifications for task ${id}`);
-    // TODO: Implement notification deletion
-    // Example:
-    // await prisma.notification.deleteMany({
-    //   where: { taskId: id }
-    // });
-
-    // Delete task from database
-    await prisma.task.delete({
-      where: { id },
-    });
-
-    // Emit WebSocket event: task:deleted
-    io.to(`task:${id}`).emit('task:deleted', {
-      taskId: id,
-      deletedBy: userId,
-    });
-
-    res.status(200).json({ 
-      message: 'Task deleted successfully',
-      refundTxHash,
-    });
+    await prisma.task.delete({ where: { id } });
+    io.to(`task:${id}`).emit('task:deleted', { taskId: id, deletedBy: userId });
+    res.status(200).json({ message: 'Task deleted successfully', refundTxHash });
   } catch (error: any) {
     console.error('Delete task error:', error);
-    res.status(500).json({ error: error.message || 'Internal server error' });
+    res.status(400).json({ error: error.message || 'Could not verify escrow refund' });
   }
 });
 

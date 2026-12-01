@@ -233,6 +233,179 @@ const ErrorContainer = styled.div`
   color: ${({ theme }) => theme.colors.danger};
 `;
 
+
+const CompletedTasksSubtitle = styled.p`
+  margin: ${({ theme }) => theme.spacing.xs} 0 0;
+  color: ${({ theme }) => theme.colors.textSecondary};
+  font-size: ${({ theme }) => theme.fontSize.sm};
+  line-height: 1.5;
+`;
+
+const CompletedTasksTableViewport = styled.div`
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid ${({ theme }) => theme.colors.border};
+  border-radius: ${({ theme }) => theme.borderRadius.md};
+  background: ${({ theme }) => theme.colors.surface};
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+
+  &:focus-visible {
+    outline: 2px solid ${({ theme }) => theme.colors.primary};
+    outline-offset: 3px;
+  }
+`;
+
+const CompletedTasksTable = styled.table`
+  width: 100%;
+  min-width: 1080px;
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
+  text-align: left;
+
+  th {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    padding: ${({ theme }) => theme.spacing.md};
+    background: ${({ theme }) => theme.colors.surfaceLight || theme.colors.surface};
+    color: ${({ theme }) => theme.colors.textSecondary};
+    border-bottom: 1px solid ${({ theme }) => theme.colors.border};
+    font-size: 0.72rem;
+    font-weight: ${({ theme }) => theme.fontWeight.semibold};
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+
+  td {
+    padding: ${({ theme }) => theme.spacing.md};
+    border-bottom: 1px solid ${({ theme }) => theme.colors.border};
+    color: ${({ theme }) => theme.colors.text};
+    font-size: ${({ theme }) => theme.fontSize.sm};
+    vertical-align: top;
+  }
+
+  tbody tr:last-child td {
+    border-bottom: none;
+  }
+
+  tbody tr {
+    transition: background 0.18s ease;
+  }
+
+  tbody tr:hover {
+    background: ${({ theme }) => theme.colors.surfaceLight || `${theme.colors.border}35`};
+  }
+
+  th:nth-child(1) { width: 27%; }
+  th:nth-child(2), th:nth-child(3) { width: 11%; }
+  th:nth-child(4) { width: 9%; }
+  th:nth-child(5) { width: 13%; }
+  th:nth-child(6) { width: 13%; }
+  th:nth-child(7) { width: 16%; }
+`;
+
+const CompletedTaskMain = styled.div`
+  min-width: 0;
+`;
+
+const CompletedTaskTitle = styled.div`
+  color: ${({ theme }) => theme.colors.text};
+  font-size: ${({ theme }) => theme.fontSize.md};
+  font-weight: ${({ theme }) => theme.fontWeight.semibold};
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+`;
+
+const CompletedTaskDescription = styled.div`
+  margin-top: ${({ theme }) => theme.spacing.xs};
+  color: ${({ theme }) => theme.colors.textSecondary};
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+`;
+
+const CompletedTaskId = styled.div`
+  margin-top: ${({ theme }) => theme.spacing.sm};
+  color: ${({ theme }) => theme.colors.textSecondary};
+  font-size: 0.72rem;
+  font-family: monospace;
+  overflow-wrap: anywhere;
+`;
+
+const CompletedBadge = styled.span`
+  display: inline-flex;
+  align-items: center;
+  gap: ${({ theme }) => theme.spacing.xs};
+  padding: ${({ theme }) => theme.spacing.xs} ${({ theme }) => theme.spacing.sm};
+  border-radius: ${({ theme }) => theme.borderRadius.full};
+  background: #16a34a20;
+  color: #16a34a;
+  font-size: 0.75rem;
+  font-weight: ${({ theme }) => theme.fontWeight.semibold};
+  white-space: nowrap;
+`;
+
+const CompletedTaskPill = styled.span`
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 9px;
+  border-radius: ${({ theme }) => theme.borderRadius.full};
+  background: ${({ theme }) => theme.colors.surfaceLight || `${theme.colors.border}55`};
+  color: ${({ theme }) => theme.colors.text};
+  font-size: 0.75rem;
+  font-weight: ${({ theme }) => theme.fontWeight.medium};
+  white-space: nowrap;
+`;
+
+const CompletedTaskSecondary = styled.div`
+  margin-top: ${({ theme }) => theme.spacing.xs};
+  color: ${({ theme }) => theme.colors.textSecondary};
+  font-size: 0.75rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+`;
+
+const CompletedTaskCode = styled.code`
+  display: block;
+  margin-top: ${({ theme }) => theme.spacing.xs};
+  color: ${({ theme }) => theme.colors.textSecondary};
+  font-size: 0.72rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+`;
+
+const CompletedTaskTags = styled.div`
+  display: flex;
+  flex-wrap: wrap;
+  gap: ${({ theme }) => theme.spacing.xs};
+  margin-top: ${({ theme }) => theme.spacing.sm};
+`;
+
+const CompletedTaskTag = styled.span`
+  padding: 3px 7px;
+  border-radius: ${({ theme }) => theme.borderRadius.full};
+  background: ${({ theme }) => theme.colors.secondary}20;
+  color: ${({ theme }) => theme.colors.secondary};
+  font-size: 0.68rem;
+`;
+
+const EmptyCompletedTasks = styled.div`
+  padding: ${({ theme }) => theme.spacing.xl};
+  text-align: center;
+  color: ${({ theme }) => theme.colors.textLight};
+  border: 1px dashed ${({ theme }) => theme.colors.border};
+  border-radius: ${({ theme }) => theme.borderRadius.md};
+  line-height: 1.6;
+`;
+
+
 export const UserDetails = () => {
   const dispatch = useAppDispatch();
   const { user } = useAppSelector((state) => state.auth);
@@ -258,6 +431,12 @@ export const UserDetails = () => {
       dispatch(fetchTasks(user.id));
     }
   }, [dispatch, user?.id]);
+
+  // Keep completed tasks separate so the profile can show their full history.
+  const completedTasks = useMemo(
+    () => tasks.filter((task) => task.completed),
+    [tasks]
+  );
 
   // Calculate task statistics
   const taskStats = useMemo(() => {
@@ -751,6 +930,170 @@ export const UserDetails = () => {
                 <StatLabel>Completion Rate</StatLabel>
               </StatItem>
             </StatsGrid>
+          )}
+        </CardBody>
+      </Card>
+
+      <Divider />
+
+      <Card>
+        <CardHeader>
+          <CardHeaderWithButton>
+            <div>
+              <CardTitle>Completed Tasks ({completedTasks.length})</CardTitle>
+              <CompletedTasksSubtitle>
+                A history of finished work, task details, rewards, and available on-chain records.
+              </CompletedTasksSubtitle>
+            </div>
+            <CompletedBadge>✓ {completedTasks.length} completed</CompletedBadge>
+          </CardHeaderWithButton>
+        </CardHeader>
+        <CardBody>
+          {tasksLoading ? (
+            <LoadingContainer>Loading completed tasks...</LoadingContainer>
+          ) : completedTasks.length === 0 ? (
+            <EmptyCompletedTasks>
+              No completed tasks yet. Tasks you finish will appear here with their details and reward information.
+            </EmptyCompletedTasks>
+          ) : (
+            <CompletedTasksTableViewport
+              role="region"
+              aria-label="Completed tasks history table"
+              tabIndex={0}
+            >
+              <CompletedTasksTable>
+                <thead>
+                  <tr>
+                    <th scope="col">Task</th>
+                    <th scope="col">Created</th>
+                    <th scope="col">Deadline</th>
+                    <th scope="col">Priority</th>
+                    <th scope="col">Assignee</th>
+                    <th scope="col">Reward</th>
+                    <th scope="col">On-chain details</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {completedTasks.map((task) => {
+                    // Older tasks may not contain optional reward or blockchain metadata.
+                    const taskDetails = task as typeof task & {
+                      createdAt?: string | Date | null;
+                      dueDate?: string | Date | null;
+                      priority?: string | null;
+                      description?: string | null;
+                      tags?: string[] | null;
+                      hasWeb3Reward?: boolean;
+                      rewardAmount?: string | number | null;
+                      rewardToken?: string | null;
+                      transactionHash?: string | null;
+                      blockchainTaskId?: string | number | null;
+                      badgeTokenId?: string | number | null;
+                      assignee?: string | null;
+                    };
+
+                    const hasCryptoReward = Boolean(taskDetails.hasWeb3Reward);
+                    const rewardAmount = taskDetails.rewardAmount;
+                    const rewardToken = taskDetails.rewardToken?.trim();
+                    const rewardDescription = !hasCryptoReward
+                      ? 'No crypto reward'
+                      : rewardAmount !== null && rewardAmount !== undefined && String(rewardAmount).trim() !== ''
+                        ? `${rewardAmount} ${rewardToken ? `Token · ${rewardToken}` : 'ETH'}`
+                        : 'Web3 reward · amount unavailable';
+
+                    const createdAt = taskDetails.createdAt
+                      ? formatDate(String(taskDetails.createdAt))
+                      : 'Not available';
+                    const dueDate = taskDetails.dueDate
+                      ? formatDate(String(taskDetails.dueDate))
+                      : 'No deadline';
+                    const transactionHash = taskDetails.transactionHash || '';
+                    const shortTransactionHash = transactionHash.length > 22
+                      ? `${transactionHash.slice(0, 10)}…${transactionHash.slice(-8)}`
+                      : transactionHash;
+                    const assignee = taskDetails.assignee || '';
+                    const shortAssignee = assignee.length > 20
+                      ? `${assignee.slice(0, 10)}…${assignee.slice(-6)}`
+                      : assignee;
+                    const hasOnChainDetails = Boolean(
+                      taskDetails.blockchainTaskId !== null && taskDetails.blockchainTaskId !== undefined
+                    ) || Boolean(transactionHash) || Boolean(
+                      taskDetails.badgeTokenId !== null && taskDetails.badgeTokenId !== undefined
+                    );
+
+                    return (
+                      <tr key={task.id}>
+                        <td>
+                          <CompletedTaskMain>
+                            <CompletedTaskTitle>{task.title || 'Untitled task'}</CompletedTaskTitle>
+                            <CompletedTaskDescription>
+                              {taskDetails.description?.trim() || 'No description provided.'}
+                            </CompletedTaskDescription>
+                            <CompletedTaskId title={task.id}>ID: {task.id}</CompletedTaskId>
+                            {taskDetails.tags && taskDetails.tags.length > 0 && (
+                              <CompletedTaskTags>
+                                {taskDetails.tags.map((tag, index) => (
+                                  <CompletedTaskTag key={`${task.id}-tag-${index}`}>{tag}</CompletedTaskTag>
+                                ))}
+                              </CompletedTaskTags>
+                            )}
+                          </CompletedTaskMain>
+                        </td>
+                        <td>{createdAt}</td>
+                        <td>{dueDate}</td>
+                        <td>
+                          <CompletedTaskPill>{taskDetails.priority || 'Medium'}</CompletedTaskPill>
+                        </td>
+                        <td>
+                          {assignee ? (
+                            <span title={assignee}>{shortAssignee}</span>
+                          ) : (
+                            <CompletedTaskSecondary>Unassigned</CompletedTaskSecondary>
+                          )}
+                        </td>
+                        <td>
+                          {hasCryptoReward ? (
+                            <>
+                              <CompletedTaskPill>{rewardAmount ?? 'Amount unavailable'} {rewardToken ? 'Token' : 'ETH'}</CompletedTaskPill>
+                              {rewardToken && (
+                                <CompletedTaskSecondary title={rewardToken}>
+                                  Token: {rewardToken.length > 18 ? `${rewardToken.slice(0, 10)}…${rewardToken.slice(-6)}` : rewardToken}
+                                </CompletedTaskSecondary>
+                              )}
+                              <CompletedTaskSecondary>Web3 reward enabled</CompletedTaskSecondary>
+                            </>
+                          ) : (
+                            <CompletedTaskSecondary>{rewardDescription}</CompletedTaskSecondary>
+                          )}
+                        </td>
+                        <td>
+                          {hasOnChainDetails ? (
+                            <>
+                              {taskDetails.blockchainTaskId !== null && taskDetails.blockchainTaskId !== undefined && (
+                                <CompletedTaskSecondary>
+                                  Blockchain task: #{taskDetails.blockchainTaskId}
+                                </CompletedTaskSecondary>
+                              )}
+                              {taskDetails.badgeTokenId !== null && taskDetails.badgeTokenId !== undefined && (
+                                <CompletedTaskSecondary>
+                                  Badge token: #{taskDetails.badgeTokenId}
+                                </CompletedTaskSecondary>
+                              )}
+                              {transactionHash && (
+                                <CompletedTaskCode title={transactionHash}>
+                                  Tx: {shortTransactionHash}
+                                </CompletedTaskCode>
+                              )}
+                            </>
+                          ) : (
+                            <CompletedTaskSecondary>No on-chain record</CompletedTaskSecondary>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </CompletedTasksTable>
+            </CompletedTasksTableViewport>
           )}
         </CardBody>
       </Card>

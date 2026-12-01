@@ -684,11 +684,11 @@ export const PublicTasks = () => {
     <TasksContainer>
       <TasksHeader>
         <PageTitle>Available Tasks</PageTitle>
-        {isAuthenticated && (
+        {/* {isAuthenticated && (
           <Button onClick={() => navigate('/my-tasks')}>
             My Tasks
           </Button>
-        )}
+        )} */}
       </TasksHeader>
 
       {!isAuthenticated && (

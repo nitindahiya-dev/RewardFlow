@@ -234,13 +234,6 @@ const InfoText = styled.div`
   margin-top: ${({ theme }) => theme.spacing.sm};
 `;
 
-const FormHelperText = styled.p`
-  font-size: ${({ theme }) => theme.fontSize.sm};
-  color: ${({ theme }) => theme.colors.textSecondary};
-  margin-top: ${({ theme }) => theme.spacing.sm};
-  text-align: center;
-`;
-
 // Modal Styles
 const ModalOverlay = styled.div`
   position: fixed;
@@ -527,6 +520,9 @@ export const Tasks = () => {
     const checkAndDeleteExpiredTasks = async () => {
       const now = new Date();
       const expiredTasks = tasks.filter(task => {
+        // Web3 escrow must be refunded by the creator's connected wallet.
+        // Never auto-delete it from a background timer.
+        if (task.hasWeb3Reward) return false;
         if (!task.dueDate) return false;
         const dueDate = new Date(task.dueDate);
         return dueDate < now && !task.completed;
@@ -594,17 +590,14 @@ export const Tasks = () => {
 
   useEffect(() => {
     const handleEscape = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        if (deleteConfirm.show) {
-          setDeleteConfirm({ show: false, taskId: null });
-        } else if (showForm) {
-          handleCancel();
-        }
+      if (e.key === 'Escape' && deleteConfirm.show) {
+        setDeleteConfirm({ show: false, taskId: null });
       }
     };
+
     window.addEventListener('keydown', handleEscape);
     return () => window.removeEventListener('keydown', handleEscape);
-  }, [deleteConfirm.show, showForm]);
+  }, [deleteConfirm.show]);
 
   useEffect(() => {
     if (editingTask && formData.description && user?.id && user?.name) {
@@ -714,56 +707,24 @@ export const Tasks = () => {
     });
   };
 
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLFormElement | HTMLInputElement | HTMLTextAreaElement>) => {
-    // Handle Ctrl+Enter (Windows/Linux) or Cmd+Enter (Mac)
-    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+  const preventImplicitSubmit = (e: React.KeyboardEvent<HTMLFormElement>) => {
+    if (e.key !== 'Enter') return;
+
+    // Keep Enter from implicitly submitting the form.
+    // Textareas retain their normal newline behavior.
+    if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
-      e.stopPropagation();
-      
-      // Find the form
-      const form = e.currentTarget.closest('form') as HTMLFormElement;
-      if (form) {
-        const submitButton = form.querySelector('button[type="submit"]') as HTMLButtonElement;
-        if (submitButton && !submitButton.disabled) {
-          // Close any open pickers first
-          setShowDatePicker(false);
-          setShowTimePicker(false);
-          
-          form.requestSubmit();
-        }
+      return;
+    }
+
+    const target = e.target;
+    if (target instanceof HTMLInputElement) {
+      const nonTextInputTypes = ['checkbox', 'radio', 'button', 'submit'];
+      if (!nonTextInputTypes.includes(target.type)) {
+        e.preventDefault();
       }
     }
   };
-
-  useEffect(() => {
-    if (!showForm) return;
-
-    const handleGlobalKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-        const target = e.target as HTMLElement;
-        if (target.closest('[role="dialog"]') || target.closest('.date-picker-dropdown') || target.closest('.time-picker-dropdown')) {
-          return;
-        }
-
-        e.preventDefault();
-        e.stopPropagation();
-        
-        const form = document.querySelector('form') as HTMLFormElement;
-        if (form) {
-          const submitButton = form.querySelector('button[type="submit"]') as HTMLButtonElement;
-          if (submitButton && !submitButton.disabled) {
-            setShowDatePicker(false);
-            setShowTimePicker(false);
-            
-            form.requestSubmit();
-          }
-        }
-      }
-    };
-
-    window.addEventListener('keydown', handleGlobalKeyDown);
-    return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-  }, [showForm]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -854,6 +815,7 @@ export const Tasks = () => {
       try {
         let transactionHash: string | null = null;
         let blockchainTaskId: string | null = null;
+        let escrowFeeBps: string | null = null;
 
         if (formData.hasWeb3Reward && formData.rewardAmount) {
           const contractAddress = import.meta.env.VITE_TASK_MANAGER_CONTRACT_ADDRESS;
@@ -930,6 +892,7 @@ export const Tasks = () => {
                     );
                 transactionHash = result.transactionHash;
                 blockchainTaskId = result.taskId;
+                escrowFeeBps = result.escrow?.feeBps ?? null;
               } else {
               // ETH reward - validate reward amount
               const rewardAmountStr = formData.rewardAmount.trim();
@@ -976,9 +939,16 @@ export const Tasks = () => {
                   );
               transactionHash = result.transactionHash;
               blockchainTaskId = result.taskId;
+              escrowFeeBps = result.escrow?.feeBps ?? null;
               }
 
-              showToast('Task created on blockchain!', 'success');
+              const feePercent = escrowFeeBps === null ? null : Number(escrowFeeBps) / 100;
+              showToast(
+                feePercent === null
+                  ? 'Task created and reward locked in blockchain escrow.'
+                  : `Task created and reward locked in escrow. Platform fee: ${feePercent.toFixed(2)}%; the remainder goes to the worker on completion.`,
+                'success'
+              );
             } catch (error: any) {
               console.error('Blockchain task creation error:', error);
               showToast(`Blockchain error: ${error.message}. Task will be created without Web3 reward.`, 'warning');
@@ -1074,19 +1044,45 @@ export const Tasks = () => {
     }
 
     try {
-      // Redux Action: deleteTask(taskId) dispatched
-      // Optimistic Update: Remove task from list (handled by Redux)
+      const taskToDelete = tasks.find(task => task.id === deleteConfirm.taskId);
+      let refundTxHash: string | null = null;
+
+      // Escrow refunds must be signed by the creator's wallet. The server must
+      // never hold a private key or attempt to move user escrow funds.
+      if (taskToDelete?.hasWeb3Reward && taskToDelete.blockchainTaskId) {
+        await contractService.connect();
+        const chainTask = await contractService.getTask(taskToDelete.blockchainTaskId);
+        const connectedWallet = ethers.getAddress(await contractService.getCurrentAddress());
+        const chainCreator = ethers.getAddress(chainTask.creator);
+
+        if (connectedWallet !== chainCreator) {
+          throw new Error('Only the wallet that created this escrow can refund and delete it.');
+        }
+
+        const chainStatus = Number(chainTask.status);
+        if (chainStatus === 3 && chainTask.rewardReleased) {
+          // It was already refunded on-chain; continue with the database cleanup.
+        } else if (chainStatus === 0) {
+          const refund = await contractService.cancelTask(taskToDelete.blockchainTaskId);
+          refundTxHash = refund.transactionHash;
+        } else if (chainStatus === 1) {
+          // Assigned tasks can only be refunded after their on-chain deadline.
+          const refund = await contractService.refundExpiredTask(taskToDelete.blockchainTaskId);
+          refundTxHash = refund.transactionHash;
+        } else {
+          throw new Error('This escrow is already completed or cannot be refunded. Keep the task record as its payment has been settled.');
+        }
+      }
+
       const result = await dispatch(deleteTask({ taskId: deleteConfirm.taskId, userId: user.id })).unwrap();
-      
-      // API Response SUCCESS
-      // Show success notification
-      if (result.refundTxHash) {
-        showToast(`Task deleted successfully! Escrow refunded. Transaction: ${result.refundTxHash.substring(0, 10)}...`, 'success');
+      const finalRefundTxHash = refundTxHash || result.refundTxHash;
+
+      if (finalRefundTxHash) {
+        showToast(`Task deleted. Escrow refunded: ${finalRefundTxHash.substring(0, 10)}...`, 'success');
       } else {
         showToast('Task deleted successfully!', 'success');
       }
-      
-      // Close any open modals
+
       setDeleteConfirm({ show: false, taskId: null });
     } catch (error: any) {
       // ERROR: Revert optimistic update (handled by Redux), Show error message, Restore task in UI (handled by revert)
@@ -1108,7 +1104,11 @@ export const Tasks = () => {
 
     // CHECK: Task already completed?
     if (task.completed) {
-      // Uncomplete task - different flow
+      if (task.hasWeb3Reward) {
+        showToast('This Web3 task is finalized on-chain and cannot be uncompleted or have its reward reversed.', 'info');
+        return;
+      }
+      // Uncomplete task - different flow for regular tasks only.
       try {
         await dispatch(toggleTaskComplete({ taskId: task.id, userId: user.id })).unwrap();
         showToast('Task uncompleted', 'success');
@@ -1346,12 +1346,14 @@ export const Tasks = () => {
           >
             Browse All Tasks
           </Button>
-          <Button 
-            onClick={showForm ? handleCancel : () => setShowForm(true)}
-            disabled={isLoading || !user?.id}
-          >
-            {showForm ? 'Cancel' : 'Add Task'}
-          </Button>
+          {!showForm && (
+            <Button
+              onClick={() => setShowForm(true)}
+              disabled={isLoading || !user?.id}
+            >
+              Add Task
+            </Button>
+          )}
         </ButtonGroup>
       </TasksHeader>
 
@@ -1397,8 +1399,8 @@ export const Tasks = () => {
       )}
 
         {showForm && (
-          <ModalOverlay onClick={handleCancel}>
-            <ModalContent onClick={(e) => e.stopPropagation()} $maxWidth="600px" $width="90%" $maxHeight="80vh">
+          <ModalOverlay>
+            <ModalContent $maxWidth="600px" $width="90%" $maxHeight="80vh">
               <CardHeader>
                 <ModalHeader>
                   <CardTitle>{editingTask ? 'Edit Task' : 'Create New Task'}</CardTitle>
@@ -1411,7 +1413,7 @@ export const Tasks = () => {
                 </ModalHeader>
               </CardHeader>
             <CardBody>
-              <Form onSubmit={handleSubmit} onKeyDown={handleKeyDown}>
+              <Form onSubmit={handleSubmit} onKeyDown={preventImplicitSubmit}>
               <FormGroup>
                 <Label htmlFor="title">Title</Label>
                 <Input
@@ -1420,7 +1422,6 @@ export const Tasks = () => {
                   name="title"
                   value={formData.title}
                   onChange={handleChange}
-                  onKeyDown={handleKeyDown}
                   placeholder="Enter task title"
                 />
               </FormGroup>
@@ -1431,7 +1432,6 @@ export const Tasks = () => {
                   name="description"
                   value={formData.description}
                   onChange={handleChange}
-                  onKeyDown={handleKeyDown}
                   placeholder="Enter task description"
                 />
                 {/* Show typing indicators for other users */}
@@ -1457,7 +1457,7 @@ export const Tasks = () => {
                   <option value="High">High</option>
                 </Input>
               </FormGroup>
-              <FormGroup>
+              {/* <FormGroup>
                 <Label htmlFor="assignee">
                   Assignee (Optional)
                   {formData.hasWeb3Reward && (
@@ -1473,14 +1473,14 @@ export const Tasks = () => {
                   value={formData.assignee}
                   onChange={handleChange}
                   placeholder={formData.hasWeb3Reward ? "0x... (leave empty for open task)" : "0x... or user ID"}
-                />
-                {formData.hasWeb3Reward && !formData.assignee && (
+                /> */}
+                {/* {formData.hasWeb3Reward && !formData.assignee && (
                   <InfoText>
                     ✓ This will be an open task - anyone can claim it
                   </InfoText>
-                )}
-              </FormGroup>
-              <FormGroup>
+                )} */}
+              {/* </FormGroup> */}
+              {/* <FormGroup>
                 <Label htmlFor="tags">Tags (Optional - comma separated)</Label>
                 <Input
                   type="text"
@@ -1506,7 +1506,6 @@ export const Tasks = () => {
                       }).replace(/\s/g, ' ') : ''}
                       onChange={() => {}}
                       onClick={() => setShowDatePicker(!showDatePicker)}
-                      onKeyDown={handleKeyDown}
                       placeholder="Select date"
                       readOnly
                     />
@@ -1538,7 +1537,6 @@ export const Tasks = () => {
                       })() : ''}
                       onChange={() => {}}
                       onClick={() => formData.dueDate && setShowTimePicker(!showTimePicker)}
-                      onKeyDown={handleKeyDown}
                       placeholder="Select time"
                       readOnly
                       disabled={!formData.dueDate}
@@ -1559,7 +1557,7 @@ export const Tasks = () => {
                     )}
                   </DateTimeInputWrapper>
                 </DateTimeContainer>
-              </FormGroup>
+              </FormGroup> */}
               <FormGroup>
                 <CheckboxWrapper>
                   <Checkbox
@@ -1584,11 +1582,11 @@ export const Tasks = () => {
                       name="rewardAmount"
                       value={formData.rewardAmount}
                       onChange={handleChange}
-                      placeholder="0.1 (for ETH) or 100 (for tokens)"
+                      placeholder="Enter amount"
                       required={formData.hasWeb3Reward}
                     />
                   </FormGroup>
-                  <FormGroup>
+                  {/* <FormGroup>
                     <Label htmlFor="rewardToken">Token Address (Optional - leave empty for ETH)</Label>
                     <Input
                       type="text"
@@ -1598,21 +1596,20 @@ export const Tasks = () => {
                       onChange={handleChange}
                       placeholder="0x... (leave empty for ETH)"
                     />
-                  </FormGroup>
+                  </FormGroup> */}
                 </>
               )}
               <Button type="submit" disabled={isLoading || isCreatingBlockchain}>
-                {isCreatingBlockchain 
-                  ? 'Creating on Blockchain...' 
-                  : isLoading 
-                    ? 'Loading...' 
-                    : editingTask 
-                      ? 'Update Task' 
-                      : 'Create Task'}
+                {isCreatingBlockchain
+                  ? 'Creating on Blockchain...'
+                  : isLoading
+                    ? 'Loading...'
+                    : editingTask
+                      ? 'Update Task'
+                      : formData.hasWeb3Reward
+                        ? 'Create Reward'
+                        : 'Create Task'}
               </Button>
-                <FormHelperText>
-                  Press Ctrl+Enter (Cmd+Enter on Mac) to submit
-                </FormHelperText>
               </Form>
             </CardBody>
           </ModalContent>
@@ -1631,7 +1628,7 @@ export const Tasks = () => {
               <p>
                 {showSearchResults && searchInput.trim().length >= 2
                   ? `No tasks match "${searchInput}"`
-                  : 'Click "Add Task" to create your first task!'}
+                  : 'Click "Add Task" to create task!'}
               </p>
             </EmptyState>
           ) : (

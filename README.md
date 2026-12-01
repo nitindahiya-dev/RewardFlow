@@ -1,547 +1,140 @@
-# RewardFlow - Task Management Platform
+# RewardFlow escrow integration
 
-A modern, full-stack task management application built with React, Redux, Node.js, and PostgreSQL. Features include user authentication, task management, Web3 integration capabilities, AI-powered suggestions, and real-time collaboration.
+This package connects the tested `TaskManager` escrow contract to the existing RewardFlow frontend and backend source that was shared in this conversation.
 
-## 📋 Table of Contents
+## What is included
 
-- [Overview](#overview)
-- [Features](#features)
-- [Tech Stack](#tech-stack)
-- [Project Structure](#project-structure)
-- [Prerequisites](#prerequisites)
-- [Installation](#installation)
-- [Configuration](#configuration)
-- [Running the Project](#running-the-project)
-- [API Endpoints](#api-endpoints)
-- [Database Schema](#database-schema)
-- [Development](#development)
-- [Project Documentation](#project-documentation)
-- [Contributing](#contributing)
-- [License](#license)
+- `src/services/contractService.ts`: ethers v6 service matching the actual TaskManager contract in this project. It supports ETH/ERC-20 escrow creation, task claiming, completion, cancellation, expiry refunds, on-chain fee reads, and fee/treasury admin methods.
+- `scripts/export-taskmanager-abi.cjs`: exports the ABI from the artifact produced by your successful Hardhat compile into `abis/TaskManager.json`.
+- `frontend/Tasks.tsx`: Tasks page with creator-wallet cancellation/refund before database deletion, Web3 auto-delete disabled, irreversible Web3 completion guard, and the actual on-chain fee percentage shown after task creation.
+- `backend/server.ts`: backend snapshot updated to verify create/claim/complete receipts and on-chain task state. It does not use a server private key to complete/refund tasks.
+- `scripts/deploy-taskmanager.cjs`: deploys TaskManager; optionally sets a treasury and links an existing TaskBadge contract.
+- `hardhat.config.network.example.js`: optional Sepolia network block to merge into your current config.
 
-## 🎯 Overview
+`PublicTasks.tsx` already calls `contractService.claimTask`, `completeTask`, and `getTask`, and sends the transaction hashes to the backend. The replacement service keeps those method names and response fields compatible, so no separate PublicTasks rewrite is required.
 
-RewardFlow is a comprehensive task management platform that combines traditional task management with modern features like Web3 integration, AI-powered suggestions, and real-time collaboration. The application is built using a monorepo structure with separate frontend and backend directories.
+## 1. Back up and install frontend files
 
-### Key Highlights
-
-- **Modern Frontend**: React 18 with TypeScript, Redux Toolkit for state management, and Styled Components for styling
-- **Robust Backend**: Node.js with Express, TypeScript, and Prisma ORM
-- **Database**: PostgreSQL with Prisma for type-safe database access
-- **Authentication**: JWT-based authentication with protected routes
-- **Scalable Architecture**: Monorepo structure ready for microservices expansion
-
-## ✨ Features
-
-### Core Features
-
-- ✅ **User Authentication**
-  - Email/password registration and login
-  - JWT token-based authentication
-  - Protected routes
-  - Session management
-
-- ✅ **Task Management**
-  - Create, read, update, and delete tasks
-  - Task completion tracking
-  - Task assignment to users
-  - Task descriptions and metadata
-
-- ✅ **User Profiles**
-  - User profile management
-  - User details page
-  - Profile customization
-
-- ✅ **Landing Page**
-  - Beautiful landing page with feature showcase
-  - Conditional navigation based on authentication state
-  - Call-to-action buttons
-
-### Planned Features
-
-- 🔄 **Web3 Integration**
-  - Crypto wallet connection (MetaMask, WalletConnect)
-  - Blockchain-based task rewards
-  - NFT badges for achievements
-  - Token economy
-
-- 🤖 **AI Features**
-  - AI-powered task suggestions
-  - Auto-categorization
-  - Smart prioritization
-  - Natural language task creation
-
-- 👥 **Real-Time Collaboration**
-  - Real-time task updates via WebSockets
-  - Collaborative editing
-  - Live comments
-  - Presence indicators
-
-- 💰 **Rewards & Payments**
-  - Crypto rewards for task completion
-  - Token staking
-  - DeFi integration
-  - Payment processing
-
-## 🛠️ Tech Stack
-
-### Frontend
-
-- **React 18** - UI library
-- **TypeScript** - Type safety
-- **Redux Toolkit** - State management
-- **React Router DOM** - Routing
-- **Styled Components** - CSS-in-JS styling
-- **Vite** - Build tool and dev server
-
-### Backend
-
-- **Node.js** - Runtime environment
-- **Express** - Web framework
-- **TypeScript** - Type safety
-- **Prisma** - ORM and database toolkit
-- **PostgreSQL** - Relational database
-- **CORS** - Cross-origin resource sharing
-- **dotenv** - Environment variable management
-
-### Development Tools
-
-- **Nodemon** - Auto-restart for backend development
-- **TypeScript** - Type checking
-- **ESLint** - Code linting (if configured)
-
-## 📁 Project Structure
-
-```
-RewardFlow/
-├── src/                          # Frontend source code
-│   ├── components/               # Reusable components
-│   │   └── common/               # Common UI components
-│   │       ├── Button.tsx
-│   │       ├── Card.tsx
-│   │       ├── Container.tsx
-│   │       ├── FormGroup.tsx
-│   │       ├── Header.tsx
-│   │       ├── Input.tsx
-│   │       ├── ProfileIcon.tsx
-│   │       ├── ProtectedRoute.tsx
-│   │       └── index.ts
-│   ├── pages/                    # Page components
-│   │   ├── Landing.tsx
-│   │   ├── Login.tsx
-│   │   ├── Signup.tsx
-│   │   ├── Tasks.tsx
-│   │   ├── Profile.tsx
-│   │   ├── UserDetails.tsx
-│   │   └── index.ts
-│   ├── store/                    # Redux store configuration
-│   │   ├── slices/               # Redux slices
-│   │   │   ├── authSlice.ts      # Authentication state
-│   │   │   ├── taskSlice.ts      # Task management state
-│   │   │   └── userSlice.ts       # User state
-│   │   ├── hooks.ts              # Typed Redux hooks
-│   │   └── index.ts              # Store configuration
-│   ├── theme/                    # Theme configuration
-│   │   ├── theme.ts              # Theme definitions
-│   │   └── styled.d.ts           # TypeScript declarations
-│   ├── App.tsx                   # Main App component
-│   ├── main.tsx                  # Application entry point
-│   └── index.css                 # Global styles
-│
-├── backend/                      # Backend source code
-│   ├── src/
-│   │   ├── config/               # Configuration files
-│   │   │   └── database.ts       # Prisma client configuration
-│   │   └── server.ts             # Express server setup
-│   ├── prisma/
-│   │   └── schema.prisma         # Database schema
-│   ├── package.json              # Backend dependencies
-│   ├── tsconfig.json             # TypeScript configuration
-│   └── nodemon.json              # Nodemon configuration
-│
-├── package.json                  # Frontend dependencies (root)
-├── vite.config.js               # Vite configuration
-├── tsconfig.json                # Frontend TypeScript config
-├── index.html                   # HTML entry point
-│
-├── PROJECT_STRUCTURE.md         # Detailed project structure guide
-├── QUICK_START.md               # Quick start guide
-├── APP_WORKFLOW.md              # Application workflow documentation
-├── COMPLEX_FEATURES_GUIDE.md    # Advanced features guide
-└── README.md                    # This file
-```
-
-## 📦 Prerequisites
-
-Before you begin, ensure you have the following installed:
-
-- **Node.js** (v18 or higher)
-- **npm** (v9 or higher) or **yarn**
-- **PostgreSQL** (v14 or higher)
-- **Git**
-
-## 🚀 Installation
-
-### 1. Clone the Repository
+Run from `/projects/RewardFlow`:
 
 ```bash
-git clone <repository-url>
-cd RewardFlow
+cp src/services/contractService.ts src/services/contractService.ts.bak
+cp /path/to/extracted/src/services/contractService.ts src/services/contractService.ts
+cp /path/to/extracted/frontend/Tasks.tsx src/pages/Tasks.tsx
 ```
 
-### 2. Install Frontend Dependencies
+The `Tasks.tsx` replacement is based on the page source you previously supplied. If you have made newer UI changes since sharing that file, merge its three escrow changes instead of overwriting your newer page:
+
+1. Before delete, the creator wallet signs `cancelTask` for an open task or `refundExpiredTask` for an assigned task after its deadline.
+2. Background auto-delete skips Web3 tasks because a wallet signature is required.
+3. A completed Web3 task cannot be marked incomplete from the app.
+
+## 2. Export the correct TaskManager ABI
+
+The frontend adapter imports `../../abis/TaskManager.json`. Generate that file from the exact contract artifact you compiled:
 
 ```bash
-npm install
+mkdir -p scripts abis
+cp /path/to/extracted/scripts/export-taskmanager-abi.cjs scripts/
+node scripts/export-taskmanager-abi.cjs
 ```
 
-### 3. Install Backend Dependencies
+Expected artifact path:
 
-```bash
-cd backend
-npm install
-cd ..
+```text
+artifacts/contracts/TaskManager.sol/TaskManager.json
 ```
 
-### 4. Set Up PostgreSQL Database
+Do not use the old TaskManager ABI. The updated contract has new tuple fields and escrow events.
 
-1. Create a PostgreSQL database:
+Keep your existing `abis/TaskBadge.json`; the updated TaskManager still supports badge minting if the badge contract is linked.
 
-```bash
-createdb taskmanager
-# Or using psql:
-psql -U postgres
-CREATE DATABASE taskmanager;
-```
+## 3. Update frontend environment
 
-2. Update the database connection string in `backend/.env` (see Configuration section)
-
-### 5. Set Up Prisma
-
-```bash
-cd backend
-
-# Generate Prisma Client
-npx prisma generate
-
-# Run database migrations
-npx prisma migrate dev --name init
-
-# (Optional) Open Prisma Studio to view database
-npx prisma studio
-```
-
-## ⚙️ Configuration
-
-### Backend Environment Variables
-
-Create a `.env` file in the `backend/` directory:
+Set the newly deployed contract address in the Vite environment file:
 
 ```env
-# Database
-DATABASE_URL="postgresql://username:password@localhost:5432/taskmanager?schema=public"
-
-# Server
-PORT=5000
-NODE_ENV=development
-
-# JWT Secret (generate a secure random string)
-JWT_SECRET="your-super-secret-jwt-key-change-this-in-production"
+VITE_TASK_MANAGER_CONTRACT_ADDRESS=0xYOUR_NEW_TASK_MANAGER_ADDRESS
+VITE_TASK_BADGE_CONTRACT_ADDRESS=0xYOUR_TASK_BADGE_ADDRESS
+VITE_REWARD_TOKEN_CONTRACT_ADDRESS=0xYOUR_REWARD_TOKEN_ADDRESS
 ```
 
-### Frontend Environment Variables
+Only the TaskManager address is required for ETH escrow. The badge and reward-token addresses are optional depending on the features you use.
 
-**Required:** Create a `.env` file in the root directory (same level as `package.json`):
+## 4. Update backend environment and server
+
+Required backend environment values:
 
 ```env
-# Frontend Environment Variables
-# API Base URL - Change this to your production URL when deploying
-VITE_API_URL=http://localhost:5000
+SEPOLIA_RPC_URL=https://YOUR_SEPOLIA_RPC_URL
+TASK_MANAGER_CONTRACT_ADDRESS=0xYOUR_NEW_TASK_MANAGER_ADDRESS
 ```
 
-**For Production:**
-```env
-VITE_API_URL=https://your-production-api.com
-```
-
-**Note:** 
-- Copy `.env.example` to `.env` and update the values
-- The `.env` file is already in `.gitignore` and won't be committed
-- See `ENV_SETUP.md` for detailed setup instructions
-
-## 🏃 Running the Project
-
-### Development Mode
-
-#### Terminal 1: Start Backend Server
+Copy the included backend server file to `backend/src/server.ts` only after backing up your current file and checking for any newer backend changes:
 
 ```bash
-cd backend
-npm run dev
+cp backend/src/server.ts backend/src/server.ts.bak
+cp /path/to/extracted/backend/server.ts backend/src/server.ts
 ```
 
-The backend server will start on `http://localhost:5000`
+The included server snapshot is based on the `backend/src/server.ts` source supplied earlier in this conversation. It verifies that:
 
-#### Terminal 2: Start Frontend Development Server
+- a task create transaction emitted `TaskCreated` and `TaskRewardEscrowed`;
+- a claim transaction emitted `TaskClaimed` and assigned the task to the linked wallet;
+- a completion transaction emitted `TaskCompleted` and `RewardDistributed`, and the task is marked completed/released on-chain;
+- Web3 task deletion is only allowed after the creator has signed a valid on-chain refund and the task is in `Cancelled` / `rewardReleased` state.
+
+It deliberately does not use `PRIVATE_KEY` to move escrow funds. Remove any escrow-specific server-wallet fallback from any newer copy of your backend too.
+
+**Authentication note:** the supplied API uses `userId` in request bodies. The receipt/wallet checks below ensure the relevant on-chain operation was signed by the wallet stored on that user, but they do not replace proper session/JWT authorization. Before enabling real funds, bind `userId` to the authenticated session on every task endpoint.
+
+## 5. Deploy a fresh contract to your devnet/testnet
+
+A changed Solidity source does not change an already deployed contract. Deploy the escrow version as a new TaskManager address. The old contract and old task records remain on the old contract.
+
+Merge the network block from `hardhat.config.network.example.js` into your current config, preserving:
+
+- Solidity `0.8.28`
+- `evmVersion: "cancun"`
+- `viaIR: true`
+- `@nomicfoundation/hardhat-ethers` plugin require
+
+Set environment variables in the terminal, not in source code:
 
 ```bash
-npm run dev
+export SEPOLIA_RPC_URL='https://YOUR_SEPOLIA_RPC_URL'
+export DEPLOYER_PRIVATE_KEY='0xYOUR_TESTNET_DEPLOYER_PRIVATE_KEY'
+export PLATFORM_TREASURY='0xYOUR_TREASURY_ADDRESS'
+# Optional, only if you already deployed TaskBadge:
+export TASK_BADGE_CONTRACT_ADDRESS='0xYOUR_TASK_BADGE_ADDRESS'
 ```
 
-The frontend will start on `http://localhost:5173`
-
-### Production Build
-
-#### Build Frontend
+Then deploy:
 
 ```bash
+npx hardhat run scripts/deploy-taskmanager.cjs --network sepolia
+```
+
+Copy the printed TaskManager address into both frontend and backend env files. Restart both development servers after changing environment variables.
+
+## 6. Verify integration
+
+From the project root:
+
+```bash
+npx hardhat clean
+npx hardhat compile
+npx hardhat test
 npm run build
 ```
 
-The built files will be in the `dist/` directory.
-
-#### Build Backend
-
-```bash
-cd backend
-npm run build
-```
-
-The compiled JavaScript will be in the `backend/dist/` directory.
-
-#### Start Production Server
-
-```bash
-cd backend
-npm start
-```
-
-## 🔌 API Endpoints
-
-### Health Check
-
-- **GET** `/api/health`
-  - Returns server health status
-  - Response: `{ "message": "Server is healthy" }`
-
-### Authentication (Planned)
-
-- **POST** `/api/auth/signup`
-  - Register a new user
-  - Body: `{ "name", "email", "password" }`
-  - Status: `501 Not Implemented`
-
-- **POST** `/api/auth/login`
-  - Login user
-  - Body: `{ "email", "password" }`
-  - Status: `501 Not Implemented`
-
-### Tasks (Planned)
-
-- **GET** `/api/tasks` - Get all tasks
-- **POST** `/api/tasks` - Create a new task
-- **GET** `/api/tasks/:id` - Get a specific task
-- **PUT** `/api/tasks/:id` - Update a task
-- **DELETE** `/api/tasks/:id` - Delete a task
-
-## 🗄️ Database Schema
-
-### User Model
-
-```prisma
-model User {
-  id        String   @id @default(uuid())
-  name      String
-  email     String   @unique
-  password  String
-  bio       String?
-  createdAt DateTime @default(now())
-  tasks     Task[]
-}
-```
-
-### Task Model
-
-```prisma
-model Task {
-  id          String   @id @default(uuid())
-  title       String
-  description String?
-  completed   Boolean  @default(false)
-  userId      String
-  user        User     @relation(fields: [userId], references: [id])
-  createdAt   DateTime @default(now())
-}
-```
-
-## 💻 Development
-
-### Code Style
-
-- Use TypeScript for type safety
-- Follow React best practices
-- Use functional components with hooks
-- Follow Redux Toolkit patterns
-
-### Adding New Features
-
-1. **Frontend**: Add components in `src/components/` or pages in `src/pages/`
-2. **Backend**: Add routes in `backend/src/server.ts` or create separate route files
-3. **Database**: Update `backend/prisma/schema.prisma` and run migrations
-4. **State Management**: Add Redux slices in `src/store/slices/`
-
-### Database Migrations
-
-```bash
-cd backend
-
-# Create a new migration
-npx prisma migrate dev --name migration_name
-
-# Apply migrations in production
-npx prisma migrate deploy
-
-# Reset database (development only)
-npx prisma migrate reset
-```
-
-### TypeScript
-
-Both frontend and backend use TypeScript. Ensure types are properly defined:
-
-- Frontend types: `src/**/*.ts` and `src/**/*.tsx`
-- Backend types: `backend/src/**/*.ts`
-
-## 📚 Project Documentation
-
-This project includes comprehensive documentation:
-
-- **[PROJECT_STRUCTURE.md](./PROJECT_STRUCTURE.md)** - Detailed project structure and organization
-- **[QUICK_START.md](./QUICK_START.md)** - Quick start guide and setup instructions
-- **[APP_WORKFLOW.md](./APP_WORKFLOW.md)** - Complete application workflows and user journeys
-- **[COMPLEX_FEATURES_GUIDE.md](./COMPLEX_FEATURES_GUIDE.md)** - Guide for advanced features (Web3, AI, Microservices)
-
-## 🧪 Testing
-
-### Backend Health Check
-
-```bash
-curl http://localhost:5000/api/health
-```
-
-Expected response:
-```json
-{
-  "message": "Server is healthy"
-}
-```
-
-### Frontend
-
-Open `http://localhost:5173` in your browser. You should see:
-- Landing page at `/`
-- Login page at `/login`
-- Signup page at `/signup`
-- Protected routes require authentication
-
-## 🐛 Troubleshooting
-
-### Backend Issues
-
-**Port already in use:**
-```bash
-# Change PORT in backend/.env or kill the process using port 5000
-```
-
-**Database connection errors:**
-- Verify PostgreSQL is running
-- Check `DATABASE_URL` in `backend/.env`
-- Ensure database exists: `createdb taskmanager`
-
-**Prisma errors:**
-```bash
-cd backend
-npx prisma generate
-npx prisma migrate dev
-```
-
-### Frontend Issues
-
-**Port already in use:**
-- Change port in `vite.config.js` or kill the process using port 5173
-
-**Build errors:**
-```bash
-# Clear cache and reinstall
-rm -rf node_modules package-lock.json
-npm install
-```
-
-**Type errors:**
-- Ensure TypeScript is properly configured
-- Check `tsconfig.json` files
-
-## 🚧 Roadmap
-
-### Phase 1: Core Features (Current)
-- ✅ Project setup and structure
-- ✅ Authentication UI
-- ✅ Task management UI
-- ✅ Protected routes
-- 🔄 Backend API implementation
-- 🔄 Database integration
-
-### Phase 2: Web3 Integration
-- 🔄 Wallet connection
-- 🔄 Smart contract integration
-- 🔄 Crypto rewards
-- 🔄 NFT badges
-
-### Phase 3: Advanced Features
-- 🔄 Real-time collaboration
-- 🔄 AI-powered suggestions
-- 🔄 Advanced analytics
-- 🔄 Mobile app
-
-## 🤝 Contributing
-
-Contributions are welcome! Please follow these steps:
-
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/amazing-feature`)
-3. Commit your changes (`git commit -m 'Add some amazing feature'`)
-4. Push to the branch (`git push origin feature/amazing-feature`)
-5. Open a Pull Request
-
-### Contribution Guidelines
-
-- Write clear commit messages
-- Follow the existing code style
-- Add tests for new features
-- Update documentation as needed
-- Ensure all tests pass
-
-## 📝 License
-
-This project is licensed under the ISC License - see the LICENSE file for details.
-
-## 👥 Authors
-
-- Project Maintainer
-
-## 🙏 Acknowledgments
-
-- React team for the amazing framework
-- Redux team for state management tools
-- Prisma team for the excellent ORM
-- All contributors and open-source libraries used
-
-## 📞 Support
-
-For support, please open an issue in the GitHub repository or contact the maintainers.
-
----
-
-**Happy Coding! 🚀**
-
-
+The 8 Hardhat escrow tests you just ran already passed. After integration, use a fresh deployment and small devnet amounts to verify the end-to-end application flow:
+
+1. Create an ETH task and confirm the creator's balance drops by the gross reward plus gas.
+2. Claim it from a different wallet.
+3. Complete it from that assignee wallet; verify worker receives the net amount and treasury receives the fee.
+4. Create another open task and cancel it from the creator wallet; confirm full refund.
+5. Create and assign a task, advance/wait past its deadline on the test chain, and refund it from the creator wallet.
+6. Repeat the payment/refund path with your ERC-20 reward token.
+
+The Solidity tests confirm contract behavior; they do not by themselves confirm the frontend ABI, backend RPC configuration, wallet identity mapping, or deployed network address.

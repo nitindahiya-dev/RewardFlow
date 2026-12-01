@@ -94,3 +94,5 @@ backend/prisma/migrations/
 
 config.bat
 .env
+
+/artifacts

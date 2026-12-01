@@ -1,640 +1,520 @@
 // src/services/contractService.ts
+// Ethers v6 service for the RewardFlow TaskManager escrow contract.
 import { ethers } from "ethers";
-import TaskManagerABI from '../../abis/TaskManager.json';
-import TaskBadgeABI from '../../abis/TaskBadge.json';
-import RewardTokenABI from '../../abis/RewardToken.json';
+import TaskManagerABI from "../../abis/TaskManager.json";
+import TaskBadgeABI from "../../abis/TaskBadge.json";
 
-// Contract addresses from environment variables
-const TASK_MANAGER_ADDRESS = import.meta.env.VITE_TASK_MANAGER_CONTRACT_ADDRESS;
-const TASK_BADGE_ADDRESS = import.meta.env.VITE_TASK_BADGE_CONTRACT_ADDRESS;
-const REWARD_TOKEN_ADDRESS = import.meta.env.VITE_REWARD_TOKEN_CONTRACT_ADDRESS;
+const TASK_MANAGER_ADDRESS = import.meta.env.VITE_TASK_MANAGER_CONTRACT_ADDRESS as string | undefined;
+const TASK_BADGE_ADDRESS = import.meta.env.VITE_TASK_BADGE_CONTRACT_ADDRESS as string | undefined;
+const REWARD_TOKEN_ADDRESS = import.meta.env.VITE_REWARD_TOKEN_CONTRACT_ADDRESS as string | undefined;
+
+// Minimal standard ERC-20 ABI. This allows the service to work with RFT or
+// another compatible ERC-20 token, without depending on a stale token artifact.
+const ERC20_ABI = [
+  "function decimals() view returns (uint8)",
+  "function symbol() view returns (string)",
+  "function balanceOf(address account) view returns (uint256)",
+  "function allowance(address owner, address spender) view returns (uint256)",
+  "function approve(address spender, uint256 amount) returns (bool)",
+];
+
+const TASK_STATUS = ["Open", "Assigned", "Completed", "Cancelled"] as const;
+const DEADLINE_BUFFER_SECONDS = 60;
+
+export interface EscrowBreakdown {
+  token: string;
+  grossAmount: string;
+  workerAmount: string;
+  platformFee: string;
+  feeBps: string;
+  feeRecipient: string;
+}
 
 export class ContractService {
   private provider: ethers.BrowserProvider | null = null;
   private signer: ethers.JsonRpcSigner | null = null;
   private taskManager: ethers.Contract | null = null;
   private taskBadge: ethers.Contract | null = null;
-  private rewardToken: ethers.Contract | null = null;
 
-  async connect() {
+  async connect(): Promise<void> {
     if (!window.ethereum) {
-      throw new Error("MetaMask not installed. Please install MetaMask to use Web3 features.");
+      throw new Error("MetaMask is not installed. Please install MetaMask to use Web3 features.");
+    }
+    if (!TASK_MANAGER_ADDRESS || !ethers.isAddress(TASK_MANAGER_ADDRESS)) {
+      throw new Error("A valid VITE_TASK_MANAGER_CONTRACT_ADDRESS is required.");
     }
 
     this.provider = new ethers.BrowserProvider(window.ethereum);
     await this.provider.send("eth_requestAccounts", []);
     this.signer = await this.provider.getSigner();
 
-    // Only create contract instances if addresses are configured
-    if (TASK_MANAGER_ADDRESS) {
-      this.taskManager = new ethers.Contract(
-        TASK_MANAGER_ADDRESS,
-        TaskManagerABI as any,
-        this.signer
-      );
+    const managerCode = await this.provider.getCode(TASK_MANAGER_ADDRESS);
+    if (!managerCode || managerCode === "0x") {
+      throw new Error(`No TaskManager contract found at ${TASK_MANAGER_ADDRESS}. Check the network and address.`);
     }
 
-    if (TASK_BADGE_ADDRESS) {
-      this.taskBadge = new ethers.Contract(
-        TASK_BADGE_ADDRESS,
-        TaskBadgeABI as any,
-        this.signer
-      );
-    }
+    this.taskManager = new ethers.Contract(TASK_MANAGER_ADDRESS, TaskManagerABI as any, this.signer);
 
-    if (REWARD_TOKEN_ADDRESS) {
-      this.rewardToken = new ethers.Contract(
-        REWARD_TOKEN_ADDRESS,
-        RewardTokenABI as any,
-        this.signer
-      );
+    if (TASK_BADGE_ADDRESS && ethers.isAddress(TASK_BADGE_ADDRESS)) {
+      this.taskBadge = new ethers.Contract(TASK_BADGE_ADDRESS, TaskBadgeABI as any, this.signer);
+    } else {
+      this.taskBadge = null;
     }
+  }
+
+  private requireConnected(): { provider: ethers.BrowserProvider; signer: ethers.JsonRpcSigner; manager: ethers.Contract } {
+    if (!this.provider || !this.signer || !this.taskManager) {
+      throw new Error("Wallet is not connected. Connect your wallet first.");
+    }
+    return { provider: this.provider, signer: this.signer, manager: this.taskManager };
+  }
+
+  private async validateDueDate(dueDate: number): Promise<void> {
+    const { provider } = this.requireConnected();
+    if (!Number.isSafeInteger(dueDate) || dueDate <= 0) {
+      throw new Error("A valid Unix due-date timestamp is required.");
+    }
+    const latestBlock = await provider.getBlock("latest");
+    const chainTimestamp = latestBlock?.timestamp ?? Math.floor(Date.now() / 1000);
+    if (dueDate <= chainTimestamp + DEADLINE_BUFFER_SECONDS) {
+      throw new Error(`Due date must be at least ${DEADLINE_BUFFER_SECONDS} seconds in the future.`);
+    }
+  }
+
+  private parseReceiptEvent(receipt: ethers.TransactionReceipt, eventName: string): any | null {
+    const { manager } = this.requireConnected();
+    for (const log of receipt.logs) {
+      try {
+        const parsed = manager.interface.parseLog({ topics: [...log.topics], data: log.data });
+        if (parsed?.name === eventName) return parsed;
+      } catch {
+        // Ignore logs emitted by other contracts (e.g. ERC-20 and TaskBadge).
+      }
+    }
+    return null;
+  }
+
+  private getTaskIdFromReceipt(receipt: ethers.TransactionReceipt): string {
+    const event = this.parseReceiptEvent(receipt, "TaskCreated");
+    if (!event?.args?.[0]) {
+      throw new Error("Task creation transaction succeeded, but the TaskCreated event was not found. Check the transaction before retrying.");
+    }
+    return event.args[0].toString();
+  }
+
+  private async getEscrowBreakdownFromReceipt(receipt: ethers.TransactionReceipt): Promise<EscrowBreakdown | null> {
+    const event = this.parseReceiptEvent(receipt, "TaskRewardEscrowed");
+    if (!event) return null;
+    return {
+      token: String(event.args[1]),
+      grossAmount: event.args[2].toString(),
+      workerAmount: event.args[3].toString(),
+      platformFee: event.args[4].toString(),
+      feeBps: event.args[5].toString(),
+      feeRecipient: String(event.args[6]),
+    };
   }
 
   async isConnected(): Promise<boolean> {
-    return this.taskManager !== null && this.signer !== null;
+    return Boolean(this.taskManager && this.signer && this.provider);
   }
 
   async getCurrentAddress(): Promise<string> {
-    if (!this.signer) {
-      throw new Error("Not connected to wallet");
-    }
-    return await this.signer.getAddress();
+    const { signer } = this.requireConnected();
+    return ethers.getAddress(await signer.getAddress());
   }
 
-  // Create an open task (anyone can claim) - assignee = address(0)
-  async createOpenTaskWithETH(
-    title: string,
-    description: string,
-    dueDate: number, // Unix timestamp
-    rewardAmount: string // Amount in ETH (e.g., "0.1")
-  ) {
+  // ------------------------------------------------------------------
+  // Create ETH-rewarded tasks. msg.value is deposited into contract escrow.
+  // ------------------------------------------------------------------
+
+  async createOpenTaskWithETH(title: string, description: string, dueDate: number, rewardAmount: string) {
     return this.createTaskWithETHInternal(title, description, ethers.ZeroAddress, dueDate, rewardAmount);
   }
 
-  // Create a pre-assigned task
-  async createAssignedTaskWithETH(
-    title: string,
-    description: string,
-    assignee: string,
-    dueDate: number, // Unix timestamp
-    rewardAmount: string // Amount in ETH (e.g., "0.1")
-  ) {
-    // Normalize and validate assignee address
+  async createAssignedTaskWithETH(title: string, description: string, assignee: string, dueDate: number, rewardAmount: string) {
     let normalizedAssignee: string;
     try {
       normalizedAssignee = ethers.getAddress(assignee);
-    } catch (error: any) {
-      throw new Error(`Invalid assignee address format: ${assignee}. Error: ${error.message}`);
+    } catch {
+      throw new Error("Invalid assignee wallet address.");
     }
-
     if (normalizedAssignee === ethers.ZeroAddress) {
-      throw new Error("Assignee cannot be the zero address. Use createOpenTaskWithETH for open tasks.");
+      throw new Error("Assignee cannot be the zero address. Use the open-task method instead.");
     }
-
     return this.createTaskWithETHInternal(title, description, normalizedAssignee, dueDate, rewardAmount);
   }
 
-  // Legacy method - kept for backward compatibility
-  async createTaskWithETH(
-    title: string,
-    description: string,
-    assignee: string,
-    dueDate: number, // Unix timestamp
-    rewardAmount: string // Amount in ETH (e.g., "0.1")
-  ) {
-    // If assignee is empty or zero address, create open task
-    if (!assignee || assignee === '' || assignee === ethers.ZeroAddress) {
+  // Backwards-compatible method used by existing Tasks.tsx.
+  async createTaskWithETH(title: string, description: string, assignee: string, dueDate: number, rewardAmount: string) {
+    if (!assignee || assignee === ethers.ZeroAddress) {
       return this.createOpenTaskWithETH(title, description, dueDate, rewardAmount);
     }
-    
     return this.createAssignedTaskWithETH(title, description, assignee, dueDate, rewardAmount);
   }
 
-  // Internal method for creating tasks with ETH
   private async createTaskWithETHInternal(
     title: string,
     description: string,
-    assignee: string, // Can be ZeroAddress for open tasks
+    assignee: string,
     dueDate: number,
     rewardAmount: string
   ) {
-    if (!TASK_MANAGER_ADDRESS) {
-      throw new Error("TaskManager contract address not configured. Please set VITE_TASK_MANAGER_CONTRACT_ADDRESS in your .env file.");
-    }
+    const { provider, signer, manager } = this.requireConnected();
+    await this.validateDueDate(dueDate);
+    if (!title.trim()) throw new Error("Task title is required.");
 
-    if (!this.taskManager) {
-      throw new Error("Not connected to wallet. Please connect your wallet first.");
-    }
-
-    // Validate due date is in the future
-    // Use a small buffer (60 seconds) to account for blockchain timestamp differences
-    const currentTimestamp = Math.floor(Date.now() / 1000);
-    const bufferSeconds = 60; // 1 minute buffer
-    if (dueDate <= currentTimestamp + bufferSeconds) {
-      throw new Error(`Due date must be at least ${bufferSeconds} seconds in the future. Current time: ${currentTimestamp}, Due date: ${dueDate}`);
-    }
-
-    // Check balance before sending
-    const balance = await this.provider!.getBalance(await this.signer!.getAddress());
-    const requiredAmount = ethers.parseEther(rewardAmount);
-    
-    // Validate reward amount is greater than 0 (in wei)
-    if (requiredAmount === 0n) {
-      throw new Error(`Reward amount must be greater than 0. You entered: ${rewardAmount} ETH`);
-    }
-    
-    // Estimate gas cost (rough estimate: 200,000 gas units)
-    // Handle RPC providers that don't support maxPriorityFeePerGas
-    let gasPrice: bigint = 0n;
+    let amount: bigint;
     try {
-      const feeData = await this.provider!.getFeeData();
-      // Use gasPrice if available, otherwise use maxFeePerGas, otherwise estimate
-      gasPrice = feeData.gasPrice || feeData.maxFeePerGas || 0n;
-      if (gasPrice === 0n) {
-        // Fallback: get gas price from latest block
-        const block = await this.provider!.getBlock('latest');
-        if (block && block.baseFeePerGas) {
-          gasPrice = block.baseFeePerGas * 2n; // Estimate 2x base fee
-        } else {
-          // Final fallback: use a reasonable estimate for Sepolia (20 gwei)
-          gasPrice = ethers.parseUnits('20', 'gwei');
-        }
-      }
-    } catch (feeError: any) {
-      console.warn('Could not get fee data, using fallback:', feeError.message);
-      // Fallback: use a reasonable estimate for Sepolia (20 gwei)
-      gasPrice = ethers.parseUnits('20', 'gwei');
+      amount = ethers.parseEther(rewardAmount.trim());
+    } catch {
+      throw new Error("Enter a valid ETH reward amount.");
     }
-    
-    const estimatedGasCost = gasPrice * 200000n;
-    const totalRequired = requiredAmount + estimatedGasCost;
-    
-    if (balance < totalRequired) {
-      throw new Error(`Insufficient balance. Required: ${ethers.formatEther(requiredAmount)} ETH (reward) + ~${ethers.formatEther(estimatedGasCost)} ETH (gas) = ${ethers.formatEther(totalRequired)} ETH total. Available: ${ethers.formatEther(balance)} ETH`);
-    }
-    
-    if (balance < requiredAmount) {
-      throw new Error(`Insufficient balance. Required: ${ethers.formatEther(requiredAmount)} ETH, Available: ${ethers.formatEther(balance)} ETH`);
+    if (amount <= 0n) throw new Error("ETH reward must be greater than zero.");
+
+    const sender = await signer.getAddress();
+    const balance = await provider.getBalance(sender);
+    const estimatedGas = BigInt(await manager.createTaskWithETH.estimateGas(
+      title.trim(), description ?? "", assignee, dueDate, { value: amount }
+    ));
+    const feeData = await provider.getFeeData();
+    const gasPrice = BigInt(feeData.maxFeePerGas ?? feeData.gasPrice ?? 0n);
+    const estimatedGasCost = gasPrice * estimatedGas;
+    if (balance < amount + estimatedGasCost) {
+      throw new Error(`Insufficient ETH. Reward: ${ethers.formatEther(amount)} ETH, available: ${ethers.formatEther(balance)} ETH, plus gas required.`);
     }
 
-    // Verify contract exists and is callable
-    const code = await this.provider!.getCode(TASK_MANAGER_ADDRESS);
-    if (code === '0x' || code === '0x0') {
-      throw new Error(`No contract found at address ${TASK_MANAGER_ADDRESS}. Please verify the contract address is correct.`);
-    }
-    console.log('Contract code length:', code.length, 'bytes');
-    
-    // Try to verify the contract has the expected function by checking if we can encode the call
-    try {
-      const iface = this.taskManager!.interface;
-      const functionFragment = iface.getFunction("createTaskWithETH");
-      if (!functionFragment) {
-        throw new Error("createTaskWithETH function not found in contract ABI");
-      }
-      const encodedData = iface.encodeFunctionData(functionFragment, [title, description, assignee, dueDate]);
-      console.log('Function encoded successfully. Data length:', encodedData.length);
-    } catch (encodeError: any) {
-      console.error('Failed to encode function call:', encodeError);
-      throw new Error(`Contract ABI mismatch. The contract at ${TASK_MANAGER_ADDRESS} might not have the expected createTaskWithETH function. Please verify the contract address and ABI.`);
-    }
+    const tx = await manager.createTaskWithETH(title.trim(), description ?? "", assignee, dueDate, { value: amount });
+    const receipt = await tx.wait();
+    if (!receipt || receipt.status !== 1) throw new Error("ETH escrow transaction failed.");
 
-    // Get current block timestamp for comparison
-    const currentBlock = await this.provider!.getBlock('latest');
-    const currentBlockTimestamp = currentBlock?.timestamp || Math.floor(Date.now() / 1000);
-    
-    // Double-check due date is in the future using blockchain timestamp
-    if (dueDate <= currentBlockTimestamp) {
-      throw new Error(`Due date must be in the future. Current blockchain time: ${currentBlockTimestamp} (${new Date(currentBlockTimestamp * 1000).toISOString()}), Your due date: ${dueDate} (${new Date(dueDate * 1000).toISOString()})`);
-    }
-
-    // Debug logging
-    console.log('Creating task with ETH:', {
-      title,
-      description,
-      assignee,
-      dueDate,
-      dueDateFormatted: new Date(dueDate * 1000).toISOString(),
-      currentTimestamp: currentBlockTimestamp,
-      currentTimestampFormatted: new Date(currentBlockTimestamp * 1000).toISOString(),
-      rewardAmount: rewardAmount,
-      requiredAmount: requiredAmount.toString(),
-      requiredAmountFormatted: ethers.formatEther(requiredAmount),
-      balance: balance.toString(),
-      balanceFormatted: ethers.formatEther(balance),
-      isDueDateFuture: dueDate > currentBlockTimestamp,
-      isAssigneeValid: assignee !== ethers.ZeroAddress && ethers.isAddress(assignee),
-      isRewardValid: requiredAmount > 0n
-    });
-
-    try {
-      console.log('Sending transaction directly with:', {
-        title,
-        description,
-        assignee,
-        dueDate,
-        value: requiredAmount.toString(),
-        valueFormatted: ethers.formatEther(requiredAmount),
-        currentBlockTimestamp,
-        isDueDateFuture: dueDate > currentBlockTimestamp
-      });
-
-      // Send transaction directly - ethers will estimate gas internally
-      // If it fails, we'll catch the error
-      const tx = await this.taskManager.createTaskWithETH(
-        title,
-        description,
-        assignee,
-        dueDate,
-        { value: requiredAmount }
-      );
-      
-      console.log('Transaction sent:', tx.hash);
-
-      const receipt = await tx.wait();
-      
-      // Extract task ID from event
-      const taskCreatedEvent = receipt.logs.find((log: any) => {
-        try {
-          const parsed = this.taskManager!.interface.parseLog(log);
-          return parsed?.name === "TaskCreated";
-        } catch {
-          return false;
-        }
-      });
-
-      let taskId: bigint | null = null;
-      if (taskCreatedEvent) {
-        const parsed = this.taskManager!.interface.parseLog(taskCreatedEvent);
-        taskId = parsed?.args[0] || null;
-      }
-
-      return {
-        transactionHash: receipt.hash,
-        taskId: taskId ? taskId.toString() : null,
-        receipt
-      };
-    } catch (error: any) {
-      console.error('Transaction error:', error);
-      
-      // Check if it's a revert error
-      if (error.code === 3 || error.message?.includes("revert") || error.message?.includes("execution reverted")) {
-        // The contract reverted - check which requirement failed
-        const errorMsg = "Transaction reverted. The contract rejected the transaction. ";
-        const checks = [];
-        
-        if (requiredAmount === 0n) {
-          checks.push("Reward amount is 0");
-        }
-        if (assignee === ethers.ZeroAddress) {
-          checks.push("Assignee is zero address");
-        }
-        if (dueDate <= currentBlockTimestamp) {
-          checks.push(`Due date (${dueDate}) is not in the future (current: ${currentBlockTimestamp})`);
-        }
-        
-        if (checks.length > 0) {
-          throw new Error(errorMsg + "Issues found: " + checks.join(", "));
-        }
-        
-        // If we can't determine the issue, provide generic message
-        throw new Error(errorMsg + "Possible reasons: 1) Contract address might be wrong, 2) Contract ABI doesn't match, 3) Contract has additional requirements we don't know about. Please verify the contract at address: " + TASK_MANAGER_ADDRESS);
-      }
-      
-      // Provide more helpful error messages
-      if (error.reason) {
-        throw new Error(`Contract error: ${error.reason}`);
-      } else if (error.data?.message) {
-        throw new Error(`Contract error: ${error.data.message}`);
-      }
-      
-      throw error;
-    }
+    return {
+      transactionHash: receipt.hash,
+      taskId: this.getTaskIdFromReceipt(receipt),
+      escrow: await this.getEscrowBreakdownFromReceipt(receipt),
+      receipt,
+    };
   }
 
-  // Create an open task with token reward
-  async createOpenTaskWithToken(
-    title: string,
-    description: string,
-    rewardAmount: string,
-    tokenAddress: string,
-    dueDate: number
-  ) {
+  // ------------------------------------------------------------------
+  // Create ERC-20 rewarded tasks. Approves and deposits tokens into escrow.
+  // ------------------------------------------------------------------
+
+  async createOpenTaskWithToken(title: string, description: string, rewardAmount: string, tokenAddress: string, dueDate: number) {
     return this.createTaskWithTokenInternal(title, description, ethers.ZeroAddress, rewardAmount, tokenAddress, dueDate);
   }
 
-  // Create an assigned task with token reward
-  async createAssignedTaskWithToken(
-    title: string,
-    description: string,
-    assignee: string,
-    rewardAmount: string,
-    tokenAddress: string,
-    dueDate: number
-  ) {
-    if (!ethers.isAddress(assignee)) {
-      throw new Error("Invalid assignee address");
+  async createAssignedTaskWithToken(title: string, description: string, assignee: string, rewardAmount: string, tokenAddress: string, dueDate: number) {
+    let normalizedAssignee: string;
+    try {
+      normalizedAssignee = ethers.getAddress(assignee);
+    } catch {
+      throw new Error("Invalid assignee wallet address.");
     }
-    if (assignee === ethers.ZeroAddress) {
-      throw new Error("Assignee cannot be zero address. Use createOpenTaskWithToken for open tasks.");
+    if (normalizedAssignee === ethers.ZeroAddress) {
+      throw new Error("Assignee cannot be the zero address. Use the open-task method instead.");
     }
-    return this.createTaskWithTokenInternal(title, description, assignee, rewardAmount, tokenAddress, dueDate);
+    return this.createTaskWithTokenInternal(title, description, normalizedAssignee, rewardAmount, tokenAddress, dueDate);
   }
 
-  // Legacy method - kept for backward compatibility
-  async createTaskWithToken(
-    title: string,
-    description: string,
-    assignee: string,
-    rewardAmount: string, // Amount in tokens (e.g., "100")
-    tokenAddress: string,
-    dueDate: number
-  ) {
-    // If assignee is empty or zero address, create open task
-    if (!assignee || assignee === '' || assignee === ethers.ZeroAddress) {
+  // Backwards-compatible method used by existing Tasks.tsx.
+  async createTaskWithToken(title: string, description: string, assignee: string, rewardAmount: string, tokenAddress: string, dueDate: number) {
+    if (!assignee || assignee === ethers.ZeroAddress) {
       return this.createOpenTaskWithToken(title, description, rewardAmount, tokenAddress, dueDate);
     }
-    
     return this.createAssignedTaskWithToken(title, description, assignee, rewardAmount, tokenAddress, dueDate);
   }
 
-  // Internal method for creating tasks with tokens
   private async createTaskWithTokenInternal(
     title: string,
     description: string,
-    assignee: string, // Can be ZeroAddress for open tasks
+    assignee: string,
     rewardAmount: string,
     tokenAddress: string,
     dueDate: number
   ) {
-    if (!TASK_MANAGER_ADDRESS) {
-      throw new Error("TaskManager contract address not configured. Please set VITE_TASK_MANAGER_CONTRACT_ADDRESS in your .env file.");
+    const { provider, signer, manager } = this.requireConnected();
+    await this.validateDueDate(dueDate);
+    if (!title.trim()) throw new Error("Task title is required.");
+    if (!ethers.isAddress(tokenAddress) || tokenAddress === ethers.ZeroAddress) {
+      throw new Error("A valid ERC-20 token address is required.");
     }
 
-    if (!this.taskManager) {
-      throw new Error("Not connected to wallet or contract not configured");
+    const normalizedTokenAddress = ethers.getAddress(tokenAddress);
+    const code = await provider.getCode(normalizedTokenAddress);
+    if (!code || code === "0x") throw new Error("No ERC-20 token contract exists at the supplied address.");
+
+    const token = new ethers.Contract(normalizedTokenAddress, ERC20_ABI, signer);
+    const decimalsValue = await token.decimals();
+    const decimals = Number(decimalsValue);
+    if (!Number.isInteger(decimals) || decimals < 0 || decimals > 36) {
+      throw new Error(`Unsupported ERC-20 decimals value: ${decimalsValue.toString()}`);
     }
 
-    if (!ethers.isAddress(tokenAddress)) {
-      throw new Error("Invalid token address");
+    let amount: bigint;
+    try {
+      amount = ethers.parseUnits(rewardAmount.trim(), decimals);
+    } catch {
+      throw new Error(`Enter a valid token reward amount (${decimals} decimal places supported).`);
+    }
+    if (amount <= 0n) throw new Error("Token reward must be greater than zero.");
+
+    const owner = await signer.getAddress();
+    const balance: bigint = await token.balanceOf(owner);
+    if (balance < amount) {
+      throw new Error(`Insufficient token balance. Required: ${rewardAmount} tokens.`);
     }
 
-    // Get token contract instance
-    const tokenContract = new ethers.Contract(
-      tokenAddress,
-      RewardTokenABI as any,
-      this.signer
-    );
+    // Approve only the required amount. Reset a smaller non-zero allowance first
+    // for tokens that enforce the approve-to-zero pattern.
+    const managerAddress = TASK_MANAGER_ADDRESS;
+    if (!managerAddress || !ethers.isAddress(managerAddress)) {
+      throw new Error("TaskManager contract address is not configured correctly.");
+    }
+    const currentAllowance: bigint = await token.allowance(owner, managerAddress);
+    if (currentAllowance < amount) {
+      if (currentAllowance > 0n) {
+        const resetTx = await token.approve(managerAddress, 0n);
+        const resetReceipt = await resetTx.wait();
+        if (!resetReceipt || resetReceipt.status !== 1) throw new Error("Could not reset the previous token allowance.");
+      }
+      const approveTx = await token.approve(managerAddress, amount);
+      const approveReceipt = await approveTx.wait();
+      if (!approveReceipt || approveReceipt.status !== 1) throw new Error("Token approval failed.");
+    }
 
-    // First, approve the contract to spend tokens
-    const amount = ethers.parseUnits(rewardAmount, 18); // Assuming 18 decimals
-    const approveTx = await tokenContract.approve(TASK_MANAGER_ADDRESS, amount);
-    await approveTx.wait();
-
-    // Then create the task
-    const tx = await this.taskManager.createTaskWithToken(
-      title,
-      description,
+    // The TaskManager transfers the approved tokens directly into escrow.
+    const tx = await manager.createTaskWithToken(
+      title.trim(),
+      description ?? "",
       assignee,
       amount,
-      tokenAddress,
+      normalizedTokenAddress,
       dueDate
     );
-
     const receipt = await tx.wait();
-    
-    // Extract task ID from event
-    const taskCreatedEvent = receipt.logs.find((log: any) => {
-      try {
-        const parsed = this.taskManager!.interface.parseLog(log);
-        return parsed?.name === "TaskCreated";
-      } catch {
-        return false;
-      }
-    });
-
-    let taskId: bigint | null = null;
-    if (taskCreatedEvent) {
-      const parsed = this.taskManager!.interface.parseLog(taskCreatedEvent);
-      taskId = parsed?.args[0] || null;
-    }
+    if (!receipt || receipt.status !== 1) throw new Error("Token escrow transaction failed.");
 
     return {
       transactionHash: receipt.hash,
-      taskId: taskId ? taskId.toString() : null,
-      receipt
+      taskId: this.getTaskIdFromReceipt(receipt),
+      escrow: await this.getEscrowBreakdownFromReceipt(receipt),
+      receipt,
     };
+  }
+
+  // ------------------------------------------------------------------
+  // Claim and complete. Completion triggers on-chain worker + treasury payouts.
+  // ------------------------------------------------------------------
+
+  async claimTask(taskId: number | string) {
+    const { manager, signer, provider } = this.requireConnected();
+    const task = await manager.getTask(taskId);
+    const status = Number(task.status);
+    if (status !== 0) throw new Error(`Task is ${TASK_STATUS[status] ?? "unknown"}; only open tasks can be claimed.`);
+    const currentAddress = ethers.getAddress(await signer.getAddress());
+    if (ethers.getAddress(task.creator) === currentAddress) throw new Error("You cannot claim your own task.");
+    const block = await provider.getBlock("latest");
+    const now = block?.timestamp ?? Math.floor(Date.now() / 1000);
+    if (Number(task.dueDate) < now) throw new Error("Task deadline has passed.");
+
+    const tx = await manager.claimTask(taskId);
+    const receipt = await tx.wait();
+    if (!receipt || receipt.status !== 1) throw new Error("Claim transaction failed.");
+    return { transactionHash: receipt.hash, receipt };
   }
 
   async completeTask(taskId: number | string) {
-    if (!this.taskManager || !this.signer) {
-      throw new Error("Not connected to wallet");
-    }
+    const { manager, signer, provider } = this.requireConnected();
+    const task = await manager.getTask(taskId);
+    const status = Number(task.status);
+    if (status !== 1) throw new Error(`Task is ${TASK_STATUS[status] ?? "unknown"}; only assigned tasks can be completed.`);
 
-    // First, check the task details to provide better error messages
-    try {
-      const task = await this.taskManager.getTask(taskId);
-      const currentAddress = await this.signer.getAddress();
-      
-      // TaskStatus enum: 0 = Open, 1 = Assigned, 2 = Completed, 3 = Cancelled
-      // Convert BigInt status to number for comparison
-      const status = Number(task.status);
-      const assignee = task.assignee;
-      
-      const statusNames = ['Open', 'Assigned', 'Completed', 'Cancelled'];
-      
-      // Task must be Assigned (status 1) to be completed
-      if (status !== 1) {
-        throw new Error(`Task is not in assigned status. Current status: ${statusNames[status] || 'Unknown'}. Only Assigned tasks can be completed.`);
-      }
-      
-      // Normalize addresses for comparison (case-insensitive)
-      const normalizedAssignee = assignee ? ethers.getAddress(assignee) : null;
-      const normalizedCurrentAddress = ethers.getAddress(currentAddress);
-      
-      if (!normalizedAssignee || normalizedAssignee === ethers.ZeroAddress) {
-        throw new Error("Task has no assignee. Please claim the task first before completing.");
-      }
-      
-      if (normalizedAssignee.toLowerCase() !== normalizedCurrentAddress.toLowerCase()) {
-        throw new Error(`Only the assignee can complete this task. Task assignee: ${normalizedAssignee}, Your address: ${normalizedCurrentAddress}`);
-      }
-      
-      // Check if deadline has passed
-      const currentTimestamp = Math.floor(Date.now() / 1000);
-      if (task.dueDate && BigInt(task.dueDate) < BigInt(currentTimestamp)) {
-        throw new Error(`Task deadline has passed. Due date: ${new Date(Number(task.dueDate) * 1000).toLocaleString()}`);
-      }
-    } catch (error: any) {
-      // If it's already our custom error, rethrow it
-      if (error.message?.includes('not in assigned') || error.message?.includes('no assignee') || error.message?.includes('Only the assignee') || error.message?.includes('deadline')) {
-        throw error;
-      }
-      // Otherwise, continue to try completing (might be a different error)
-    }
+    const currentAddress = ethers.getAddress(await signer.getAddress());
+    const assignee = ethers.getAddress(task.assignee);
+    if (assignee === ethers.ZeroAddress) throw new Error("This task has no assignee. Claim it before completing it.");
+    if (assignee !== currentAddress) throw new Error(`Only the assigned worker can complete this task. Assignee: ${assignee}`);
 
-    const tx = await this.taskManager.completeTask(taskId);
+    const block = await provider.getBlock("latest");
+    const now = block?.timestamp ?? Math.floor(Date.now() / 1000);
+    if (Number(task.dueDate) < now) throw new Error("Task deadline has passed.");
+    if (task.rewardReleased) throw new Error("The escrow reward has already been released.");
+
+    const tx = await manager.completeTask(taskId);
     const receipt = await tx.wait();
-    
-    // Extract badge token ID from TaskCompleted event
-    const taskCompletedEvent = receipt.logs.find((log: any) => {
-      try {
-        const parsed = this.taskManager!.interface.parseLog(log);
-        return parsed?.name === "TaskCompleted";
-      } catch {
-        return false;
-      }
-    });
+    if (!receipt || receipt.status !== 1) throw new Error("Task completion and escrow payout failed.");
 
-    let badgeTokenId: bigint | null = null;
-    if (taskCompletedEvent) {
-      const parsed = this.taskManager!.interface.parseLog(taskCompletedEvent);
-      // TaskCompleted event: (taskId, assignee, rewardAmount, badgeTokenId)
-      badgeTokenId = parsed?.args[3] || null;
-    }
+    const completedEvent = this.parseReceiptEvent(receipt, "TaskCompleted");
+    const distributedEvent = this.parseReceiptEvent(receipt, "RewardDistributed");
+    const badgeTokenId = completedEvent?.args?.[3]?.toString() ?? null;
 
-    return {
-      receipt,
-      badgeTokenId: badgeTokenId ? badgeTokenId.toString() : null
-    };
-  }
-
-  async getTask(taskId: number | string) {
-    if (!this.taskManager) {
-      throw new Error("Not connected to wallet");
-    }
-    return await this.taskManager.getTask(taskId);
-  }
-
-  // Claim an open task
-  async claimTask(taskId: number | string) {
-    if (!this.taskManager) {
-      throw new Error("Not connected to wallet");
-    }
-
-    // First, check the task status to provide better error messages
-    try {
-      const task = await this.taskManager.getTask(taskId);
-      
-      // TaskStatus enum: 0 = Open, 1 = Assigned, 2 = Completed, 3 = Cancelled
-      // Convert BigInt status to number for comparison
-      const status = Number(task.status);
-      const assignee = task.assignee;
-      
-      const statusNames = ['Open', 'Assigned', 'Completed', 'Cancelled'];
-      
-      // Task must be Open (status 0) to be claimable
-      if (status !== 0) {
-        throw new Error(`Task is not open for claiming. Current status: ${statusNames[status] || 'Unknown'}. Only Open tasks can be claimed.`);
-      }
-      
-      // Check if task already has an assignee (should be zero address for open tasks)
-      if (assignee && assignee !== ethers.ZeroAddress) {
-        throw new Error(`Task is already assigned to ${assignee}. Cannot claim.`);
-      }
-      
-      // Check if deadline has passed
-      const currentTimestamp = Math.floor(Date.now() / 1000);
-      const dueDate = Number(task.dueDate);
-      if (dueDate && dueDate < currentTimestamp) {
-        throw new Error(`Task deadline has passed. Due date: ${new Date(dueDate * 1000).toLocaleString()}`);
-      }
-    } catch (error: any) {
-      // If it's already our custom error, rethrow it
-      if (error.message?.includes('not open') || error.message?.includes('already assigned') || error.message?.includes('deadline')) {
-        throw error;
-      }
-      // Otherwise, continue to try claiming (might be a different error)
-    }
-
-    const tx = await this.taskManager.claimTask(taskId);
-    const receipt = await tx.wait();
-    
     return {
       transactionHash: receipt.hash,
-      receipt
+      receipt,
+      badgeTokenId,
+      distribution: distributedEvent ? {
+        taskId: distributedEvent.args[0].toString(),
+        assignee: String(distributedEvent.args[1]),
+        feeRecipient: String(distributedEvent.args[2]),
+        token: String(distributedEvent.args[3]),
+        grossAmount: distributedEvent.args[4].toString(),
+        workerAmount: distributedEvent.args[5].toString(),
+        platformFee: distributedEvent.args[6].toString(),
+      } : null,
     };
   }
 
-  // Get all open tasks (for browsing)
+  // ------------------------------------------------------------------
+  // Refund operations. cancelTask only works while Open; expired refund also
+  // supports Assigned tasks after the deadline, as enforced by the contract.
+  // ------------------------------------------------------------------
+
+  async cancelTask(taskId: number | string) {
+    const { manager, signer } = this.requireConnected();
+    const task = await manager.getTask(taskId);
+    if (ethers.getAddress(task.creator) !== ethers.getAddress(await signer.getAddress())) {
+      throw new Error("Only the task creator can cancel this task.");
+    }
+    if (Number(task.status) !== 0) throw new Error("Only an open, unclaimed task can be cancelled. Use expired refund after the deadline for assigned tasks.");
+    const tx = await manager.cancelTask(taskId);
+    const receipt = await tx.wait();
+    if (!receipt || receipt.status !== 1) throw new Error("Task cancellation/refund failed.");
+    return { transactionHash: receipt.hash, receipt };
+  }
+
+  async refundExpiredTask(taskId: number | string) {
+    const { manager, signer, provider } = this.requireConnected();
+    const task = await manager.getTask(taskId);
+    if (ethers.getAddress(task.creator) !== ethers.getAddress(await signer.getAddress())) {
+      throw new Error("Only the task creator can reclaim this escrow.");
+    }
+    const status = Number(task.status);
+    if (status !== 0 && status !== 1) throw new Error(`Cannot refund a task in ${TASK_STATUS[status] ?? "unknown"} status.`);
+    const block = await provider.getBlock("latest");
+    const now = block?.timestamp ?? Math.floor(Date.now() / 1000);
+    if (now <= Number(task.dueDate)) throw new Error("The task deadline has not passed yet.");
+
+    const tx = await manager.refundExpiredTask(taskId);
+    const receipt = await tx.wait();
+    if (!receipt || receipt.status !== 1) throw new Error("Expired escrow refund failed.");
+    return { transactionHash: receipt.hash, receipt };
+  }
+
+  // ------------------------------------------------------------------
+  // Read helpers
+  // ------------------------------------------------------------------
+
+  async getTask(taskId: number | string) {
+    const { manager } = this.requireConnected();
+    return manager.getTask(taskId);
+  }
+
   async getAllOpenTasks() {
-    if (!this.taskManager) {
-      throw new Error("Not connected to wallet");
-    }
-    return await this.taskManager.getAllOpenTasks();
+    const { manager } = this.requireConnected();
+    return manager.getAllOpenTasks();
   }
 
-  // Get tasks created by user
   async getUserCreatedTasks(userAddress: string) {
-    if (!this.taskManager) {
-      throw new Error("Not connected to wallet");
-    }
-    return await this.taskManager.getUserCreatedTasks(userAddress);
+    const { manager } = this.requireConnected();
+    if (!ethers.isAddress(userAddress)) throw new Error("Invalid wallet address.");
+    return manager.getUserCreatedTasks(ethers.getAddress(userAddress));
   }
 
-  // Get tasks assigned to user
   async getUserAssignedTasks(userAddress: string) {
-    if (!this.taskManager) {
-      throw new Error("Not connected to wallet");
-    }
-    return await this.taskManager.getUserAssignedTasks(userAddress);
+    const { manager } = this.requireConnected();
+    if (!ethers.isAddress(userAddress)) throw new Error("Invalid wallet address.");
+    return manager.getUserAssignedTasks(ethers.getAddress(userAddress));
   }
 
-  // Legacy method - kept for backward compatibility
   async getUserTasks(userAddress: string) {
-    // Return both created and assigned tasks
     const [created, assigned] = await Promise.all([
       this.getUserCreatedTasks(userAddress),
-      this.getUserAssignedTasks(userAddress)
+      this.getUserAssignedTasks(userAddress),
     ]);
-    
-    // Combine and deduplicate task IDs
-    const allTaskIds = [...created, ...assigned];
-    const uniqueTaskIds = Array.from(new Set(allTaskIds.map(id => id.toString()))).map(id => BigInt(id));
-    return uniqueTaskIds;
+    const ids = [...created, ...assigned].map((id: bigint) => id.toString());
+    return [...new Set(ids)].map((id) => BigInt(id));
   }
 
-  // Get badge for a task
-  async getBadgeForTask(taskId: number | string) {
-    if (!this.taskBadge) {
-      throw new Error("TaskBadge contract not configured");
+  async getPlatformFeeBps(): Promise<string> {
+    const { manager } = this.requireConnected();
+    return (await manager.platformFeeBps()).toString();
+  }
+
+  async getPlatformTreasury(): Promise<string> {
+    const { manager } = this.requireConnected();
+    return ethers.getAddress(await manager.platformTreasury());
+  }
+
+  async getTaskEscrowBreakdown(taskId: number | string) {
+    const task = await this.getTask(taskId);
+    return {
+      grossAmount: task.rewardAmount.toString(),
+      platformFee: task.platformFeeAmount.toString(),
+      workerAmount: task.workerRewardAmount.toString(),
+      feeBps: task.feeBps.toString(),
+      feeRecipient: ethers.getAddress(task.feeRecipient),
+      rewardToken: ethers.getAddress(task.rewardToken),
+      rewardReleased: Boolean(task.rewardReleased),
+    };
+  }
+
+  async setPlatformTreasury(newTreasury: string) {
+    const { manager } = this.requireConnected();
+    if (!ethers.isAddress(newTreasury) || newTreasury === ethers.ZeroAddress) throw new Error("Invalid treasury address.");
+    const tx = await manager.setPlatformTreasury(ethers.getAddress(newTreasury));
+    const receipt = await tx.wait();
+    if (!receipt || receipt.status !== 1) throw new Error("Treasury update failed.");
+    return { transactionHash: receipt.hash, receipt };
+  }
+
+  async setPlatformFeeBps(newFeeBps: number) {
+    const { manager } = this.requireConnected();
+    if (!Number.isInteger(newFeeBps) || newFeeBps < 0 || newFeeBps > 1000) {
+      throw new Error("Platform fee must be between 0 and 1000 basis points (0%–10%).");
     }
+    const tx = await manager.setPlatformFeeBps(newFeeBps);
+    const receipt = await tx.wait();
+    if (!receipt || receipt.status !== 1) throw new Error("Platform fee update failed.");
+    return { transactionHash: receipt.hash, receipt };
+  }
+
+  async getBadgeForTask(taskId: number | string) {
+    if (!this.taskBadge) throw new Error("TaskBadge contract is not configured.");
     try {
       return await this.taskBadge.getBadgeForTask(taskId);
     } catch {
-      return null; // Badge not minted yet
+      return null;
     }
   }
 
-  // Check if a badge exists for a task
-  async hasBadgeForTask(taskId: number | string) {
-    if (!this.taskBadge) {
-      return false;
-    }
+  async hasBadgeForTask(taskId: number | string): Promise<boolean> {
+    if (!this.taskBadge) return false;
     try {
-      return await this.taskBadge.hasBadgeForTask(taskId);
+      return Boolean(await this.taskBadge.hasBadgeForTask(taskId));
     } catch {
       return false;
     }
   }
 
   async getBalance(): Promise<string> {
-    if (!this.signer) {
-      throw new Error("Not connected to wallet");
-    }
-    const balance = await this.provider!.getBalance(await this.signer.getAddress());
-    return ethers.formatEther(balance);
+    const { provider, signer } = this.requireConnected();
+    return ethers.formatEther(await provider.getBalance(await signer.getAddress()));
   }
 
-  async getTokenBalance(): Promise<string> {
-    if (!this.rewardToken || !this.signer) {
-      throw new Error("Not connected to wallet or token not configured");
+  async getTokenBalance(tokenAddress: string = REWARD_TOKEN_ADDRESS ?? ""): Promise<string> {
+    const { signer, provider } = this.requireConnected();
+    if (!tokenAddress || !ethers.isAddress(tokenAddress)) {
+      throw new Error("A valid reward token address is not configured.");
     }
-    const address = await this.signer.getAddress();
-    const balance = await this.rewardToken.balanceOf(address);
-    return ethers.formatUnits(balance, 18);
+    const code = await provider.getCode(tokenAddress);
+    if (!code || code === "0x") throw new Error("No token contract found at the configured address.");
+    const token = new ethers.Contract(tokenAddress, ERC20_ABI, provider);
+    const [balance, decimals] = await Promise.all([
+      token.balanceOf(await signer.getAddress()),
+      token.decimals(),
+    ]);
+    return ethers.formatUnits(balance, Number(decimals));
   }
 }
 
 export const contractService = new ContractService();
-
