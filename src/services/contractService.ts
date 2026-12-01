@@ -1,6 +1,7 @@
 // src/services/contractService.ts
 // Ethers v6 service for the RewardFlow TaskManager escrow contract.
 import { ethers } from "ethers";
+import { resolveActiveWalletProvider, ensureSepoliaNetwork } from "../utils/wallet";
 import TaskManagerABI from "../../abis/TaskManager.json";
 import TaskBadgeABI from "../../abis/TaskBadge.json";
 
@@ -31,34 +32,105 @@ export interface EscrowBreakdown {
 }
 
 export class ContractService {
+  private injectedProvider: any = null;
   private provider: ethers.BrowserProvider | null = null;
   private signer: ethers.JsonRpcSigner | null = null;
   private taskManager: ethers.Contract | null = null;
   private taskBadge: ethers.Contract | null = null;
 
-  async connect(): Promise<void> {
-    if (!window.ethereum) {
-      throw new Error("MetaMask is not installed. Please install MetaMask to use Web3 features.");
-    }
+  async connect(expectedWalletAddress?: string): Promise<void> {
     if (!TASK_MANAGER_ADDRESS || !ethers.isAddress(TASK_MANAGER_ADDRESS)) {
       throw new Error("A valid VITE_TASK_MANAGER_CONTRACT_ADDRESS is required.");
     }
 
-    this.provider = new ethers.BrowserProvider(window.ethereum);
-    await this.provider.send("eth_requestAccounts", []);
-    this.signer = await this.provider.getSigner();
+    // Restore the exact wallet selected during authentication. The in-memory
+    // provider is lost on browser refresh, so resolveActiveWalletProvider()
+    // rediscovers the saved extension and matches its authorized account.
+    const injected = await resolveActiveWalletProvider(expectedWalletAddress);
 
-    const managerCode = await this.provider.getCode(TASK_MANAGER_ADDRESS);
-    if (!managerCode || managerCode === "0x") {
-      throw new Error(`No TaskManager contract found at ${TASK_MANAGER_ADDRESS}. Check the network and address.`);
+    if (!injected || typeof injected.request !== "function") {
+      throw new Error("No selected EVM wallet is available. Reconnect your wallet before using escrow.");
     }
 
-    this.taskManager = new ethers.Contract(TASK_MANAGER_ADDRESS, TaskManagerABI as any, this.signer);
+    // Clear stale contract instances before reconnecting or switching wallets.
+    this.injectedProvider = null;
+    this.provider = null;
+    this.signer = null;
+    this.taskManager = null;
+    this.taskBadge = null;
 
-    if (TASK_BADGE_ADDRESS && ethers.isAddress(TASK_BADGE_ADDRESS)) {
-      this.taskBadge = new ethers.Contract(TASK_BADGE_ADDRESS, TaskBadgeABI as any, this.signer);
-    } else {
+    try {
+      const accounts = await injected.request({ method: "eth_requestAccounts" });
+      if (!Array.isArray(accounts) || typeof accounts[0] !== "string" || !ethers.isAddress(accounts[0])) {
+        throw new Error("The selected wallet did not return an account. Unlock it and reconnect.");
+      }
+
+      const expectedAddress = expectedWalletAddress && ethers.isAddress(expectedWalletAddress)
+        ? ethers.getAddress(expectedWalletAddress)
+        : null;
+      const accountList = accounts.filter((account: unknown): account is string =>
+        typeof account === "string" && ethers.isAddress(account)
+      );
+      const selectedAccount = expectedAddress
+        ? accountList.find((account: string) => ethers.getAddress(account).toLowerCase() === expectedAddress.toLowerCase())
+        : accountList[0];
+
+      if (!selectedAccount) {
+        const firstAvailable = accountList[0] ? ethers.getAddress(accountList[0]) : "none";
+        if (expectedAddress) {
+          throw new Error(`The connected wallet account (${firstAvailable}) does not match the signed-in wallet (${expectedAddress}). Select the correct account in your wallet.`);
+        }
+        throw new Error("The selected wallet did not return a valid EVM account. Unlock it and reconnect.");
+      }
+
+      const connectedAddress = ethers.getAddress(selectedAccount);
+      await ensureSepoliaNetwork(injected);
+
+      this.injectedProvider = injected;
+      this.provider = new ethers.BrowserProvider(injected as any, "any");
+
+      const network = await this.provider.getNetwork();
+      if (network.chainId !== 11155111n) {
+        throw new Error(
+          `The selected wallet is not connected to Sepolia. Current chain ID: ${network.chainId.toString()}.`
+        );
+      }
+
+      this.signer = await this.provider.getSigner(selectedAccount);
+
+      const managerCode = await this.provider.getCode(TASK_MANAGER_ADDRESS);
+      if (!managerCode || managerCode === "0x") {
+        throw new Error(
+          `No TaskManager contract found at ${TASK_MANAGER_ADDRESS} on Sepolia. Check the network and address.`
+        );
+      }
+
+      this.taskManager = new ethers.Contract(
+        TASK_MANAGER_ADDRESS,
+        TaskManagerABI as any,
+        this.signer
+      );
+
+      if (TASK_BADGE_ADDRESS && ethers.isAddress(TASK_BADGE_ADDRESS)) {
+        this.taskBadge = new ethers.Contract(
+          TASK_BADGE_ADDRESS,
+          TaskBadgeABI as any,
+          this.signer
+        );
+      } else {
+        this.taskBadge = null;
+      }
+
+      console.info(
+        "[RewardFlow] Selected wallet provider connected on Sepolia (chain ID 11155111)."
+      );
+    } catch (error) {
+      this.injectedProvider = null;
+      this.provider = null;
+      this.signer = null;
+      this.taskManager = null;
       this.taskBadge = null;
+      throw error;
     }
   }
 
@@ -116,7 +188,16 @@ export class ContractService {
   }
 
   async isConnected(): Promise<boolean> {
-    return Boolean(this.taskManager && this.signer && this.provider);
+    if (!this.injectedProvider || !this.taskManager || !this.signer || !this.provider) return false;
+    try {
+      const chainId = String(await this.injectedProvider.request({ method: "eth_chainId" })).toLowerCase();
+      if (chainId !== "0xaa36a7") return false;
+      const accounts: string[] = await this.injectedProvider.request({ method: "eth_accounts" });
+      const signerAddress = (await this.signer.getAddress()).toLowerCase();
+      return accounts.some(account => account.toLowerCase() === signerAddress);
+    } catch {
+      return false;
+    }
   }
 
   async getCurrentAddress(): Promise<string> {

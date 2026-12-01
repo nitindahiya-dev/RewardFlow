@@ -1,0 +1,222 @@
+// scripts/diagnose-claim-rpc.cjs
+// Read-only Sepolia diagnosis for TaskManager.claimTask(taskId).
+// Performs eth_call and estimateGas only. It DOES NOT broadcast a transaction.
+
+const hre = require("hardhat");
+const { ethers } = hre;
+
+const CONTRACT_ADDRESS =
+  process.env.VITE_TASK_MANAGER_CONTRACT_ADDRESS ||
+  process.env.TASK_MANAGER_CONTRACT_ADDRESS ||
+  "0xf70A68D991c6ee9F052F8b2d09f389b5647103F9";
+
+const TASK_ID = process.env.TASK_ID || process.argv[2] || "1";
+const CLAIMANT =
+  process.env.CLAIMING_WALLET ||
+  "0x7150d1cefd7dbf65d027e06c0b2edc2b723f4893";
+
+function getRevertData(error) {
+  const candidates = [
+    error?.data,
+    error?.error?.data,
+    error?.info?.error?.data,
+    error?.info?.error?.error?.data,
+    error?.error?.error?.data,
+    error?.data?.data,
+    error?.info?.data,
+  ];
+
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && /^0x[0-9a-fA-F]{8,}$/.test(candidate)) {
+      return candidate;
+    }
+    if (candidate && typeof candidate === "object") {
+      for (const nested of Object.values(candidate)) {
+        if (typeof nested === "string" && /^0x[0-9a-fA-F]{8,}$/.test(nested)) {
+          return nested;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function explainError(contract, error) {
+  const data = getRevertData(error);
+  if (data) {
+    if (data.startsWith("0x08c379a0")) {
+      try {
+        const reason = ethers.AbiCoder.defaultAbiCoder().decode(
+          ["string"],
+          `0x${data.slice(10)}`,
+        )[0];
+        return `Revert reason: ${reason}`;
+      } catch {}
+    }
+
+    if (data.startsWith("0x4e487b71")) {
+      return `Solidity panic: ${data}`;
+    }
+
+    try {
+      const parsed = contract.interface.parseError(data);
+      if (parsed) {
+        return `Custom error: ${parsed.name}(${parsed.args.map((x) => String(x)).join(", ")})`;
+      }
+    } catch {}
+
+    return `Revert data: ${data}`;
+  }
+
+  return [
+    error?.shortMessage,
+    error?.reason,
+    error?.info?.error?.message,
+    error?.error?.message,
+    error?.message,
+  ].filter(Boolean).join(" | ") || "No revert data was returned by the RPC.";
+}
+
+function valueFrom(result, key, index) {
+  if (result && result[key] !== undefined) return result[key];
+  if (result && result[index] !== undefined) return result[index];
+  return undefined;
+}
+
+async function main() {
+  if (!ethers.isAddress(CONTRACT_ADDRESS)) {
+    throw new Error(`Invalid TaskManager address: ${CONTRACT_ADDRESS}`);
+  }
+  if (!ethers.isAddress(CLAIMANT)) {
+    throw new Error(`Invalid claimant wallet: ${CLAIMANT}`);
+  }
+
+  const network = await ethers.provider.getNetwork();
+  if (network.chainId !== 11155111n) {
+    throw new Error(`Expected Sepolia chain 11155111, got ${network.chainId}.`);
+  }
+
+  const code = await ethers.provider.getCode(CONTRACT_ADDRESS);
+  if (!code || code === "0x") {
+    throw new Error(`No contract code at ${CONTRACT_ADDRESS} on Sepolia.`);
+  }
+
+  const artifact = await hre.artifacts.readArtifact("TaskManager");
+  const contract = new ethers.Contract(CONTRACT_ADDRESS, artifact.abi, ethers.provider);
+
+  const claimFunction = contract.interface.getFunction("claimTask");
+  if (!claimFunction) {
+    throw new Error("The compiled TaskManager ABI does not contain claimTask(uint256).");
+  }
+
+  const selector = contract.interface.getFunction("claimTask(uint256)").selector;
+  const balance = await ethers.provider.getBalance(CLAIMANT);
+  const feeData = await ethers.provider.getFeeData();
+
+  let task = null;
+  let getterUsed = null;
+
+  if (contract.interface.getFunction("getTask")) {
+    task = await contract.getTask(TASK_ID);
+    getterUsed = "getTask(uint256)";
+  } else if (contract.interface.getFunction("tasks")) {
+    task = await contract.tasks(TASK_ID);
+    getterUsed = "tasks(uint256)";
+  } else {
+    console.log("Task getter is not present in the local ABI; continuing with claim simulation.");
+  }
+
+  const latestBlock = await ethers.provider.getBlock("latest");
+  const currentAddress = ethers.getAddress(CLAIMANT);
+
+  console.log("\n=== CLAIM DIAGNOSTIC (READ ONLY) ===");
+  console.log(JSON.stringify({
+    network: "Sepolia",
+    chainId: network.chainId.toString(),
+    contract: CONTRACT_ADDRESS,
+    taskId: String(TASK_ID),
+    function: "claimTask(uint256)",
+    selector,
+    claimant: currentAddress,
+    claimantBalanceETH: ethers.formatEther(balance),
+    maxFeePerGasGwei: feeData.maxFeePerGas == null ? null : ethers.formatUnits(feeData.maxFeePerGas, "gwei"),
+    gasPriceGwei: feeData.gasPrice == null ? null : ethers.formatUnits(feeData.gasPrice, "gwei"),
+    latestBlock: latestBlock.number,
+    latestBlockTime: new Date(latestBlock.timestamp * 1000).toISOString(),
+    getterUsed,
+  }, null, 2));
+
+  if (task) {
+    // getTask() returns the complete struct (including the two strings).
+    // Solidity's autogenerated public mapping getter omits dynamic strings,
+    // so its tuple indices are shorter.
+    const isMappingGetter = getterUsed === "tasks(uint256)";
+    const indexes = isMappingGetter
+      ? { creator: 1, assignee: 2, status: 8, dueDate: 10, rewardReleased: 13 }
+      : { creator: 3, assignee: 4, status: 10, dueDate: 12, rewardReleased: 14 };
+
+    const creatorRaw = valueFrom(task, "creator", indexes.creator);
+    const assigneeRaw = valueFrom(task, "assignee", indexes.assignee);
+    const statusRaw = valueFrom(task, "status", indexes.status);
+    const dueDateRaw = valueFrom(task, "dueDate", indexes.dueDate);
+    const rewardReleasedRaw = valueFrom(task, "rewardReleased", indexes.rewardReleased);
+
+    let creator = null;
+    let assignee = null;
+    try { if (creatorRaw) creator = ethers.getAddress(creatorRaw); } catch {}
+    try { if (assigneeRaw) assignee = ethers.getAddress(assigneeRaw); } catch {}
+
+    const dueDate = dueDateRaw == null ? null : Number(dueDateRaw);
+    const status = statusRaw == null ? null : Number(statusRaw);
+    const statusNames = ["Open", "Assigned", "Completed", "Cancelled"];
+
+    console.log("\n=== ON-CHAIN TASK STATE ===");
+    console.log(JSON.stringify({
+      title: valueFrom(task, "title", 1) ?? null,
+      creator,
+      assignee,
+      status: status == null ? null : (statusNames[status] || `Unknown ${status}`),
+      dueDate: dueDate == null ? null : new Date(dueDate * 1000).toISOString(),
+      deadlinePassed: dueDate == null ? null : latestBlock.timestamp > dueDate,
+      rewardReleased: rewardReleasedRaw == null ? null : Boolean(rewardReleasedRaw),
+      claimantIsCreator: creator == null ? null : creator.toLowerCase() === currentAddress.toLowerCase(),
+      claimantIsAssignee: assignee == null ? null : assignee.toLowerCase() === currentAddress.toLowerCase(),
+    }, null, 2));
+  }
+
+  console.log("\n=== ETH_CALL SIMULATION ===");
+  try {
+    const result = await ethers.provider.call({
+      to: CONTRACT_ADDRESS,
+      from: currentAddress,
+      data: contract.interface.encodeFunctionData("claimTask", [TASK_ID]),
+    });
+    console.log("PASS: contract simulation accepted the claim.", result);
+  } catch (error) {
+    console.log("FAIL:", explainError(contract, error));
+  }
+
+  console.log("\n=== GAS ESTIMATION ===");
+  try {
+    const gas = await ethers.provider.estimateGas({
+      to: CONTRACT_ADDRESS,
+      from: currentAddress,
+      data: contract.interface.encodeFunctionData("claimTask", [TASK_ID]),
+    });
+    const price = feeData.maxFeePerGas ?? feeData.gasPrice ?? 0n;
+    console.log("PASS: estimated gas =", gas.toString());
+    console.log("Estimated maximum gas cost (ETH) =", ethers.formatEther(gas * price));
+    if (balance < gas * price) {
+      console.log("WARNING: claimant balance may be insufficient for the estimated gas cost.");
+    }
+  } catch (error) {
+    console.log("FAIL:", explainError(contract, error));
+  }
+
+  console.log("\nNo transaction was sent. No funds were moved.");
+}
+
+main().catch((error) => {
+  console.error("\nDiagnostic setup error:", error.message || error);
+  process.exitCode = 1;
+});

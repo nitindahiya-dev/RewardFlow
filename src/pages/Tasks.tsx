@@ -11,6 +11,12 @@ import { useToast } from '../components/common/Toast';
 import { realtimeService } from '../services/realtimeService';
 import { TypingIndicator, CommentSection } from '../components/common';
 
+// Date input values must use the user's local calendar date (not UTC).
+const getLocalDateInputValue = (date: Date = new Date()) => {
+  const localDate = new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
+  return localDate.toISOString().slice(0, 10);
+};
+
 const TasksContainer = styled(PageContainer)`
   max-width: 900px;
   padding: ${({ theme }) => theme.spacing.md};
@@ -487,6 +493,7 @@ export const Tasks = () => {
   const [showTimePicker, setShowTimePicker] = useState(false);
   const [searchInput, setSearchInput] = useState('');
   const [showSearchResults, setShowSearchResults] = useState(false);
+  const editingWeb3Task = Boolean(editingTask && tasks.find((task) => task.id === editingTask)?.hasWeb3Reward);
   
   const [typingUsers, setTypingUsers] = useState<Map<string, { userName: string; timeoutId: NodeJS.Timeout }>>(new Map());
   const [typingTimeout, setTypingTimeout] = useState<NodeJS.Timeout | null>(null);
@@ -812,18 +819,27 @@ export const Tasks = () => {
       ? formData.tags.split(',').map(tag => tag.trim()).filter(tag => tag.length > 0)
       : [];
 
-      try {
-        let transactionHash: string | null = null;
-        let blockchainTaskId: string | null = null;
+    if (formData.hasWeb3Reward && !formData.dueDate) {
+      showToast('Choose a due date for the Web3 escrow task.', 'error');
+      return;
+    }
+
+    if (formData.hasWeb3Reward && !formData.rewardAmount.trim()) {
+      showToast('Enter an escrow reward amount before creating this task.', 'error');
+      return;
+    }
+
+    let transactionHash: string | null = null;
+    let blockchainTaskId: string | null = null;
+
+    try {
         let escrowFeeBps: string | null = null;
 
-        if (formData.hasWeb3Reward && formData.rewardAmount) {
+        if (formData.hasWeb3Reward) {
           const contractAddress = import.meta.env.VITE_TASK_MANAGER_CONTRACT_ADDRESS;
           if (!contractAddress) {
-            showToast('Web3 rewards are not configured. Task will be created without Web3 reward.', 'warning');
-            formData.hasWeb3Reward = false;
-            transactionHash = null;
-            blockchainTaskId = null;
+            showToast('Web3 escrow is not configured. No task was created.', 'error');
+            return;
           } else {
             if (!dueDateUnix) {
               showToast('Due date is required for Web3 rewards', 'error');
@@ -951,12 +967,8 @@ export const Tasks = () => {
               );
             } catch (error: any) {
               console.error('Blockchain task creation error:', error);
-              showToast(`Blockchain error: ${error.message}. Task will be created without Web3 reward.`, 'warning');
-              // Continue to create task in database without blockchain data
-              // Reset Web3 reward flag so task is created as regular task
-              formData.hasWeb3Reward = false;
-              transactionHash = null;
-              blockchainTaskId = null;
+              showToast(`Escrow transaction failed: ${error.message}. No task was saved.`, 'error');
+              return;
             } finally {
               setIsCreatingBlockchain(false);
             }
@@ -993,8 +1005,17 @@ export const Tasks = () => {
         showToast('Task created successfully!', 'success');
         setFormData({ title: '', description: '', dueDate: '', dueTime: '', priority: 'Medium', assignee: '', tags: '', hasWeb3Reward: false, rewardAmount: '', rewardToken: '' });
         setShowForm(false);
+        setShowDatePicker(false);
+        setShowTimePicker(false);
       } catch (error: any) {
-        showToast(error.message || 'Failed to create task', 'error');
+        if (transactionHash && blockchainTaskId) {
+          console.error('On-chain escrow exists but the application database save failed.', {
+            blockchainTaskId, transactionHash, error,
+          });
+          showToast(`Escrow task ${blockchainTaskId} was created on Sepolia, but the app could not save its record. Do not create it again. Check the browser console for the transaction hash.`, 'error');
+        } else {
+          showToast(error.message || 'Failed to create task', 'error');
+        }
       }
   };
 
@@ -1230,6 +1251,8 @@ export const Tasks = () => {
     setFormData({ title: '', description: '', dueDate: '', dueTime: '', priority: 'Medium', assignee: '', tags: '', hasWeb3Reward: false, rewardAmount: '', rewardToken: '' });
     setEditingTask(null);
     setShowForm(false);
+    setShowDatePicker(false);
+    setShowTimePicker(false);
   };
 
   // Countdown timer component
@@ -1325,13 +1348,14 @@ export const Tasks = () => {
     // Remove completed tasks
     if (task.completed) return false;
     
-    // Filter out expired tasks (unless completed)
+    // Ordinary expired tasks can be hidden. Web3 escrow tasks must remain
+    // visible to their creator so an expired assigned escrow can be refunded.
     if (task.dueDate) {
       const dueDate = new Date(task.dueDate);
       const now = new Date();
-      return dueDate >= now;
+      if (dueDate < now && !task.hasWeb3Reward) return false;
     }
-    
+
     return true;
   });
 
@@ -1457,14 +1481,9 @@ export const Tasks = () => {
                   <option value="High">High</option>
                 </Input>
               </FormGroup>
-              {/* <FormGroup>
+              <FormGroup>
                 <Label htmlFor="assignee">
-                  Assignee (Optional)
-                  {formData.hasWeb3Reward && (
-                    <HelperText>
-                      💡 Leave empty to create an open task (anyone can claim)
-                    </HelperText>
-                  )}
+                  {formData.hasWeb3Reward ? 'Assignee Wallet (Optional)' : 'Assignee (Optional)'}
                 </Label>
                 <Input
                   type="text"
@@ -1472,55 +1491,54 @@ export const Tasks = () => {
                   name="assignee"
                   value={formData.assignee}
                   onChange={handleChange}
-                  placeholder={formData.hasWeb3Reward ? "0x... (leave empty for open task)" : "0x... or user ID"}
-                /> */}
-                {/* {formData.hasWeb3Reward && !formData.assignee && (
-                  <InfoText>
-                    ✓ This will be an open task - anyone can claim it
-                  </InfoText>
-                )} */}
-              {/* </FormGroup> */}
-              {/* <FormGroup>
-                <Label htmlFor="tags">Tags (Optional - comma separated)</Label>
-                <Input
-                  type="text"
-                  id="tags"
-                  name="tags"
-                  value={formData.tags}
-                  onChange={handleChange}
-                  placeholder="tag1, tag2, tag3"
+                  placeholder={formData.hasWeb3Reward
+                    ? '0x... (leave empty to allow anyone to claim)'
+                    : 'User ID or wallet address'}
+                  disabled={editingWeb3Task}
                 />
+                {formData.hasWeb3Reward && (
+                  <InfoText>
+                    Leave empty to create an open task. A worker can claim it from Browse Tasks.
+                  </InfoText>
+                )}
               </FormGroup>
               <FormGroup>
-                <Label htmlFor="dueDate">Due Date & Time (Optional)</Label>
+                <Label htmlFor="dueDate">
+                  Due Date {formData.hasWeb3Reward ? '(required for Web3 escrow)' : '(optional)'}
+                </Label>
                 <DateTimeContainer>
                   <DateTimeInputWrapper>
                     <Input
                       type="text"
                       id="dueDate"
                       name="dueDate"
-                      value={formData.dueDate ? new Date(formData.dueDate + 'T00:00:00').toLocaleDateString('en-GB', {
+                      value={formData.dueDate ? new Date(`${formData.dueDate}T00:00:00`).toLocaleDateString('en-GB', {
                         day: '2-digit',
                         month: 'short',
                         year: 'numeric'
-                      }).replace(/\s/g, ' ') : ''}
+                      }) : ''}
                       onChange={() => {}}
-                      onClick={() => setShowDatePicker(!showDatePicker)}
-                      placeholder="Select date"
+                      onClick={() => !editingWeb3Task && setShowDatePicker(!showDatePicker)}
+                      placeholder="Select due date"
                       readOnly
+                      required={formData.hasWeb3Reward}
+                      disabled={editingWeb3Task}
                     />
                     <IconWrapper>
                       <CalendarIcon />
                     </IconWrapper>
-                    <DatePicker
-                      value={formData.dueDate}
-                      onChange={(date) => {
-                        setFormData({ ...formData, dueDate: date });
-                      }}
-                      minDate={new Date().toISOString().split('T')[0]}
-                      isOpen={showDatePicker}
-                      onClose={() => setShowDatePicker(false)}
-                    />
+                    {!editingWeb3Task && (
+                      <DatePicker
+                        value={formData.dueDate}
+                        onChange={(date) => {
+                          setFormData((prev) => ({ ...prev, dueDate: date }));
+                          setShowDatePicker(false);
+                        }}
+                        minDate={getLocalDateInputValue()}
+                        isOpen={showDatePicker}
+                        onClose={() => setShowDatePicker(false)}
+                      />
+                    )}
                   </DateTimeInputWrapper>
                   <DateTimeInputWrapper>
                     <Input
@@ -1529,26 +1547,27 @@ export const Tasks = () => {
                       name="dueTime"
                       value={formData.dueTime ? (() => {
                         const [hours, minutes] = formData.dueTime.split(':');
-                        const hour = parseInt(hours || '0');
-                        const minute = parseInt(minutes || '0');
+                        const hour = parseInt(hours || '0', 10);
+                        const minute = parseInt(minutes || '0', 10);
                         const period = hour >= 12 ? 'PM' : 'AM';
                         const displayHour = hour === 0 ? 12 : hour > 12 ? hour - 12 : hour;
                         return `${String(displayHour).padStart(2, '0')}:${String(minute).padStart(2, '0')} ${period}`;
                       })() : ''}
                       onChange={() => {}}
-                      onClick={() => formData.dueDate && setShowTimePicker(!showTimePicker)}
-                      placeholder="Select time"
+                      onClick={() => !editingWeb3Task && formData.dueDate && setShowTimePicker(!showTimePicker)}
+                      placeholder="Select time (optional)"
                       readOnly
-                      disabled={!formData.dueDate}
+                      disabled={!formData.dueDate || editingWeb3Task}
                     />
                     <IconWrapper>
                       <ClockIcon />
                     </IconWrapper>
-                    {showTimePicker && formData.dueDate && (
+                    {!editingWeb3Task && showTimePicker && formData.dueDate && (
                       <TimePicker
                         value={formData.dueTime || '12:00'}
                         onChange={(time) => {
-                          setFormData({ ...formData, dueTime: time });
+                          setFormData((prev) => ({ ...prev, dueTime: time }));
+                          setShowTimePicker(false);
                         }}
                         isOpen={showTimePicker}
                         onClose={() => setShowTimePicker(false)}
@@ -1557,7 +1576,28 @@ export const Tasks = () => {
                     )}
                   </DateTimeInputWrapper>
                 </DateTimeContainer>
-              </FormGroup> */}
+                <InfoText>
+                  {formData.hasWeb3Reward
+                    ? 'A future deadline is required by the escrow contract. If no time is selected, the deadline is 11:59 PM.'
+                    : 'Optional. If you choose a date without a time, the deadline is 11:59 PM.'}
+                </InfoText>
+                {editingWeb3Task && (
+                  <InfoText>
+                    Escrow deadlines cannot be changed after the task is created. Cancel/refund the escrow and create a new task to change its deadline.
+                  </InfoText>
+                )}
+              </FormGroup>
+              <FormGroup>
+                <Label htmlFor="tags">Tags (Optional - comma separated)</Label>
+                <Input
+                  type="text"
+                  id="tags"
+                  name="tags"
+                  value={formData.tags}
+                  onChange={handleChange}
+                  placeholder="design, frontend, review"
+                />
+              </FormGroup>
               <FormGroup>
                 <CheckboxWrapper>
                   <Checkbox
@@ -1566,6 +1606,7 @@ export const Tasks = () => {
                     name="hasWeb3Reward"
                     checked={formData.hasWeb3Reward}
                     onChange={(e) => setFormData({ ...formData, hasWeb3Reward: e.target.checked })}
+                    disabled={editingWeb3Task}
                   />
                   <CheckboxLabel completed={false}>
                     Enable Web3 Crypto Reward
@@ -1584,19 +1625,27 @@ export const Tasks = () => {
                       onChange={handleChange}
                       placeholder="Enter amount"
                       required={formData.hasWeb3Reward}
+                      disabled={editingWeb3Task}
                     />
                   </FormGroup>
-                  {/* <FormGroup>
-                    <Label htmlFor="rewardToken">Token Address (Optional - leave empty for ETH)</Label>
+                  <FormGroup>
+                    <Label htmlFor="rewardToken">ERC-20 Token Address (Optional)</Label>
                     <Input
                       type="text"
                       id="rewardToken"
                       name="rewardToken"
                       value={formData.rewardToken}
                       onChange={handleChange}
-                      placeholder="0x... (leave empty for ETH)"
+                      placeholder="0x... (leave empty to pay in Sepolia ETH)"
+                      disabled={editingWeb3Task}
                     />
-                  </FormGroup> */}
+                    <InfoText>
+                      Leave this blank for native Sepolia ETH. Enter an ERC-20 contract address to escrow that token instead.
+                    </InfoText>
+                  </FormGroup>
+                  <InfoText>
+                    Escrow locks the full reward when the task is created. The current platform fee is 5%; the worker receives 95% on successful completion. Eligible refunds return the full reward to the creator.
+                  </InfoText>
                 </>
               )}
               <Button type="submit" disabled={isLoading || isCreatingBlockchain}>
@@ -1664,14 +1713,12 @@ export const Tasks = () => {
                   }}>
                     Edit
                   </Button>
-                  {!task.dueDate && (
-                    <Button size="sm" variant="danger" onClick={(e) => {
-                      e.stopPropagation();
-                      handleDeleteClick(task.id);
-                    }}>
-                      Delete
-                    </Button>
-                  )}
+                  <Button size="sm" variant="danger" onClick={(e) => {
+                    e.stopPropagation();
+                    handleDeleteClick(task.id);
+                  }}>
+                    {task.hasWeb3Reward ? 'Cancel / Refund' : 'Delete'}
+                  </Button>
                 </TaskActions>
               </TaskHeader>
               <TaskDescription>
@@ -1720,9 +1767,15 @@ export const Tasks = () => {
       {deleteConfirm.show && (
         <ModalOverlay onClick={handleDeleteCancel}>
           <ModalContent onClick={(e) => e.stopPropagation()}>
-            <ModalTitle>Delete Task</ModalTitle>
+            <ModalTitle>
+              {tasks.find((task) => task.id === deleteConfirm.taskId)?.hasWeb3Reward
+                ? 'Cancel / Refund Escrow'
+                : 'Delete Task'}
+            </ModalTitle>
             <ModalMessage>
-              Are you sure you want to delete this task? This action cannot be undone.
+              {tasks.find((task) => task.id === deleteConfirm.taskId)?.hasWeb3Reward
+                ? 'This submits a transaction from the task creator wallet. Open tasks can be cancelled and fully refunded. Assigned tasks can be refunded only after their on-chain deadline. The task record is removed after the refund succeeds.'
+                : 'Are you sure you want to delete this task? This action cannot be undone.'}
             </ModalMessage>
             <ModalActions>
               <Button variant="outline" onClick={handleDeleteCancel}>

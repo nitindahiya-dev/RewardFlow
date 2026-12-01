@@ -1,13 +1,11 @@
 import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import styled from 'styled-components';
+import { createPortal } from 'react-dom';
 import { ethers } from 'ethers';
 import {
   PageContainer,
   Card,
-  CardHeader,
-  CardTitle,
-  CardBody,
   Button,
   useToast,
 } from '../components/common';
@@ -96,6 +94,11 @@ const TaskCard = styled(Card)`
   
   &:hover {
     transform: translateY(-4px);
+  }
+
+  &:focus-visible {
+    outline: 2px solid ${({ theme }) => theme.colors.primary};
+    outline-offset: 3px;
   }
 `;
 
@@ -237,6 +240,318 @@ const ErrorMessage = styled.div`
   margin-bottom: ${({ theme }) => theme.spacing.xl};
 `;
 
+
+const DetailsOverlay = styled.div`
+  position: fixed;
+  inset: 0;
+  z-index: 2147482000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  padding: 24px;
+  background: rgba(7, 4, 12, 0.78);
+  backdrop-filter: blur(9px);
+  -webkit-backdrop-filter: blur(9px);
+  animation: taskDetailsFadeIn 160ms ease-out;
+
+  @keyframes taskDetailsFadeIn {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+
+  @media (max-width: 600px) {
+    align-items: flex-end;
+    padding: 10px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    animation: none;
+  }
+`;
+
+const DetailsDialog = styled.section`
+  display: flex;
+  flex-direction: column;
+  width: min(100%, 720px);
+  max-height: min(820px, calc(100dvh - 48px));
+  min-height: 280px;
+  overflow: hidden;
+  border: 1px solid ${({ theme }) => theme.colors.border};
+  border-radius: 22px;
+  background:
+    radial-gradient(circle at 100% 0%, rgba(151, 64, 190, 0.16), transparent 38%),
+    ${({ theme }) => theme.colors.surface};
+  box-shadow: 0 30px 100px rgba(0, 0, 0, 0.62);
+  animation: taskDetailsSlideUp 180ms ease-out;
+
+  @keyframes taskDetailsSlideUp {
+    from { opacity: 0; transform: translateY(12px) scale(0.99); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+
+  @media (max-width: 600px) {
+    max-height: calc(100dvh - 20px);
+    min-height: 260px;
+    border-radius: 19px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    animation: none;
+  }
+`;
+
+const DetailsHeader = styled.div`
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: ${({ theme }) => theme.spacing.lg};
+  padding: 24px 28px 20px;
+  border-bottom: 1px solid ${({ theme }) => theme.colors.border};
+  background: rgba(18, 12, 25, 0.72);
+
+  @media (max-width: 600px) {
+    padding: 20px 18px 16px;
+  }
+`;
+
+const DetailsHeaderContent = styled.div`
+  min-width: 0;
+`;
+
+const DetailsEyebrow = styled.div`
+  margin-bottom: 8px;
+  color: ${({ theme }) => theme.colors.primary};
+  font-size: 10px;
+  font-weight: 750;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+`;
+
+const DetailsTitle = styled.h2`
+  margin: 0;
+  color: ${({ theme }) => theme.colors.text};
+  font-size: clamp(20px, 3vw, 26px);
+  line-height: 1.25;
+  font-weight: ${({ theme }) => theme.fontWeight.bold};
+  overflow-wrap: anywhere;
+`;
+
+const DetailsSubtitle = styled.p`
+  margin: 7px 0 0;
+  color: ${({ theme }) => theme.colors.textSecondary};
+  font-size: 12px;
+  line-height: 1.5;
+`;
+
+const CloseDetailsButton = styled.button`
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  flex: 0 0 36px;
+  border: 1px solid ${({ theme }) => theme.colors.border};
+  border-radius: 10px;
+  background: ${({ theme }) => theme.colors.surfaceLight};
+  color: ${({ theme }) => theme.colors.textSecondary};
+  cursor: pointer;
+  transition: all 140ms ease;
+
+  &:hover {
+    color: ${({ theme }) => theme.colors.text};
+    border-color: ${({ theme }) => theme.colors.primary};
+    background: ${({ theme }) => theme.colors.surfaceHover};
+  }
+
+  &:focus-visible {
+    outline: 2px solid ${({ theme }) => theme.colors.primary};
+    outline-offset: 2px;
+  }
+`;
+
+const DetailsBody = styled.div`
+  min-height: 0;
+  overflow-y: auto;
+  padding: 24px 28px;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: ${({ theme }) => theme.colors.primary} transparent;
+
+  &::-webkit-scrollbar { width: 6px; }
+  &::-webkit-scrollbar-thumb {
+    border-radius: 99px;
+    background: ${({ theme }) => theme.colors.primary}99;
+  }
+
+  @media (max-width: 600px) {
+    padding: 18px;
+  }
+`;
+
+const DetailsHero = styled.div`
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(150px, 210px);
+  gap: 14px;
+  margin-bottom: 24px;
+
+  @media (max-width: 520px) {
+    grid-template-columns: 1fr;
+  }
+`;
+
+const DetailsHighlight = styled.div`
+  padding: 17px 18px;
+  border: 1px solid ${({ theme }) => theme.colors.border};
+  border-radius: 14px;
+  background: ${({ theme }) => theme.colors.surfaceLight};
+`;
+
+const HighlightLabel = styled.div`
+  margin-bottom: 7px;
+  color: ${({ theme }) => theme.colors.textSecondary};
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.09em;
+`;
+
+const HighlightValue = styled.div`
+  color: ${({ theme }) => theme.colors.text};
+  font-size: 20px;
+  line-height: 1.25;
+  font-weight: ${({ theme }) => theme.fontWeight.bold};
+  overflow-wrap: anywhere;
+`;
+
+const HighlightCaption = styled.div`
+  margin-top: 5px;
+  color: ${({ theme }) => theme.colors.textSecondary};
+  font-size: 11px;
+  line-height: 1.4;
+`;
+
+const DetailsSection = styled.section`
+  margin-top: 22px;
+`;
+
+const DetailsSectionTitle = styled.h3`
+  margin: 0 0 12px;
+  color: ${({ theme }) => theme.colors.text};
+  font-size: 13px;
+  font-weight: ${({ theme }) => theme.fontWeight.semibold};
+`;
+
+const FullDescription = styled.p`
+  margin: 0;
+  color: ${({ theme }) => theme.colors.textLight};
+  font-size: 13px;
+  line-height: 1.75;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+`;
+
+const DetailsGrid = styled.div`
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+
+  @media (max-width: 440px) {
+    grid-template-columns: 1fr;
+  }
+`;
+
+const DetailItem = styled.div`
+  min-width: 0;
+  padding: 13px 14px;
+  border: 1px solid ${({ theme }) => theme.colors.border};
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.025);
+`;
+
+const DetailLabel = styled.div`
+  margin-bottom: 6px;
+  color: ${({ theme }) => theme.colors.textSecondary};
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+`;
+
+const DetailValue = styled.div`
+  color: ${({ theme }) => theme.colors.text};
+  font-size: 12px;
+  line-height: 1.5;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+`;
+
+const TagsList = styled.div`
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+`;
+
+const TagChip = styled.span`
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 10px;
+  border: 1px solid ${({ theme }) => theme.colors.border};
+  border-radius: 999px;
+  color: ${({ theme }) => theme.colors.textLight};
+  background: ${({ theme }) => theme.colors.surfaceLight};
+  font-size: 11px;
+`;
+
+const ChainInfo = styled.div`
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 14px 15px;
+  border: 1px solid rgba(139, 92, 246, 0.28);
+  border-radius: 12px;
+  background: rgba(99, 102, 241, 0.07);
+`;
+
+const ChainInfoRow = styled.div`
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 14px;
+  color: ${({ theme }) => theme.colors.textSecondary};
+  font-size: 11px;
+
+  strong {
+    color: ${({ theme }) => theme.colors.text};
+    font-weight: 600;
+    text-align: right;
+    overflow-wrap: anywhere;
+  }
+`;
+
+const DetailsFooter = styled.div`
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 16px 28px 20px;
+  border-top: 1px solid ${({ theme }) => theme.colors.border};
+  background: rgba(18, 12, 25, 0.72);
+
+  @media (max-width: 600px) {
+    padding: 14px 18px max(16px, env(safe-area-inset-bottom));
+  }
+
+  @media (max-width: 420px) {
+    display: grid;
+    grid-template-columns: 1fr;
+  }
+`;
+
+const DetailsFooterButton = styled(Button)`
+  min-width: 130px;
+`;
+
 interface PublicTask {
   id: string;
   title: string;
@@ -251,6 +566,10 @@ interface PublicTask {
   priority: string;
   tags: string[];
   creatorName: string;
+  // Optional fields are rendered only when the API provides them.
+  transactionHash?: string | null;
+  assignee?: string | null;
+  attachments?: string[] | null;
 }
 
 export const PublicTasks = () => {
@@ -259,6 +578,7 @@ export const PublicTasks = () => {
   const [error, setError] = useState<string | null>(null);
   const [claimingTaskId, setClaimingTaskId] = useState<string | null>(null);
   const [claimedTasks, setClaimedTasks] = useState<Set<string>>(new Set()); // Track claimed tasks by task ID
+  const [selectedTask, setSelectedTask] = useState<PublicTask | null>(null);
   
   const { isAuthenticated, user } = useAppSelector((state) => state.auth);
   const navigate = useNavigate();
@@ -267,13 +587,17 @@ export const PublicTasks = () => {
   // Check task claim status from blockchain
   const checkTaskClaimStatus = async (task: PublicTask) => {
     if (!task.hasWeb3Reward || !task.blockchainTaskId) {
-      // For non-Web3 tasks, check if assignee exists (from backend)
-      // PublicTask doesn't have assignee field, so we'll check blockchain for Web3 tasks
+      // For non-Web3 tasks, assignee information is handled by the backend.
       return false;
     }
 
+    // Public visitors do not need a wallet connection to browse tasks. Only
+    // query per-wallet escrow state when an authenticated wallet is available.
+    const expectedWalletAddress = (user as any)?.walletAddress as string | undefined;
+    if (!isAuthenticated || !expectedWalletAddress) return false;
+
     try {
-      await contractService.connect();
+      await contractService.connect(expectedWalletAddress);
       const blockchainTaskId = typeof task.blockchainTaskId === 'string' 
         ? parseInt(task.blockchainTaskId) 
         : task.blockchainTaskId;
@@ -329,6 +653,23 @@ export const PublicTasks = () => {
     fetchPublicTasks();
   }, [showToast]);
 
+  useEffect(() => {
+    if (!selectedTask) return;
+
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSelectedTask(null);
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [selectedTask]);
+
   const formatDate = (dateString: string | null): string => {
     if (!dateString) return 'No due date';
     const date = new Date(dateString);
@@ -341,7 +682,9 @@ export const PublicTasks = () => {
 
   const formatReward = (task: PublicTask): string => {
     if (task.hasWeb3Reward) {
-      return `${task.rewardAmount} ETH`;
+      return task.rewardToken
+        ? `${task.rewardAmount} ERC-20`
+        : `${task.rewardAmount} ETH`;
     }
     if (task.rewardToken) {
       return `${task.rewardAmount} Tokens`;
@@ -349,15 +692,23 @@ export const PublicTasks = () => {
     return 'No reward';
   };
 
-  const handleTaskClick = async (task: PublicTask) => {
-    if (!isAuthenticated) {
-      showToast('Please login to view task details', 'info');
-      navigate('/login', { state: { from: { pathname: '/tasks' } } });
-      return;
-    }
+  const formatDateTime = (dateString: string | null): string => {
+    if (!dateString) return 'Not available';
+    const date = new Date(dateString);
+    if (Number.isNaN(date.getTime())) return 'Not available';
+    return date.toLocaleString(undefined, {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+    });
+  };
 
-    // If authenticated, navigate to task details or show details modal
-    showToast('Task details coming soon!', 'info');
+  // Public task details are viewable without logging in. Authentication is
+  // required only when the user tries to claim or complete a task.
+  const handleTaskClick = (task: PublicTask) => {
+    setSelectedTask(task);
   };
 
   const handleClaimTask = async (task: PublicTask) => {
@@ -385,7 +736,7 @@ export const PublicTasks = () => {
         
         // Claim via smart contract
         try {
-          await contractService.connect();
+          await contractService.connect((user as any)?.walletAddress);
           
           const blockchainTaskId = typeof task.blockchainTaskId === 'string' 
             ? parseInt(task.blockchainTaskId) 
@@ -534,7 +885,7 @@ export const PublicTasks = () => {
       if (task.hasWeb3Reward && task.blockchainTaskId) {
         // Complete via smart contract
         try {
-          await contractService.connect();
+          await contractService.connect((user as any)?.walletAddress);
           
           const blockchainTaskId = typeof task.blockchainTaskId === 'string' 
             ? parseInt(task.blockchainTaskId) 
@@ -715,7 +1066,19 @@ export const PublicTasks = () => {
       ) : (
         <TasksGrid>
           {tasks.map((task) => (
-            <TaskCard key={task.id} onClick={() => handleTaskClick(task)}>
+            <TaskCard
+              key={task.id}
+              onClick={() => handleTaskClick(task)}
+              role="button"
+              tabIndex={0}
+              aria-label={`View details for ${task.title}`}
+              onKeyDown={(event: React.KeyboardEvent) => {
+                if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
+                  event.preventDefault();
+                  handleTaskClick(task);
+                }
+              }}
+            >
               <TaskHeader>
                 <TaskTitle>{task.title}</TaskTitle>
                 {task.hasWeb3Reward && task.rewardAmount > 0 && (
@@ -781,6 +1144,202 @@ export const PublicTasks = () => {
             </TaskCard>
           ))}
         </TasksGrid>
+      )}
+
+      {selectedTask && createPortal(
+        <DetailsOverlay
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setSelectedTask(null);
+          }}
+        >
+          <DetailsDialog
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="task-details-title"
+            onMouseDown={(event) => event.stopPropagation()}
+          >
+            <DetailsHeader>
+              <DetailsHeaderContent>
+                <DetailsEyebrow>Task details</DetailsEyebrow>
+                <DetailsTitle id="task-details-title">{selectedTask.title}</DetailsTitle>
+                <DetailsSubtitle>
+                  Task #{selectedTask.id} · Created by {selectedTask.creatorName || 'Anonymous'}
+                </DetailsSubtitle>
+              </DetailsHeaderContent>
+              <CloseDetailsButton
+                type="button"
+                aria-label="Close task details"
+                onClick={() => setSelectedTask(null)}
+              >
+                <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                  <path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+                </svg>
+              </CloseDetailsButton>
+            </DetailsHeader>
+
+            <DetailsBody>
+              <DetailsHero>
+                <DetailsHighlight>
+                  <HighlightLabel>Reward</HighlightLabel>
+                  <HighlightValue>{formatReward(selectedTask)}</HighlightValue>
+                  <HighlightCaption>
+                    {selectedTask.hasWeb3Reward
+                      ? (selectedTask.rewardToken ? 'ERC-20 escrow reward' : 'Sepolia ETH escrow reward')
+                      : selectedTask.rewardToken ? 'Platform token reward' : 'No crypto reward attached'}
+                  </HighlightCaption>
+                </DetailsHighlight>
+                <DetailsHighlight>
+                  <HighlightLabel>Deadline</HighlightLabel>
+                  <HighlightValue>{selectedTask.dueDate ? formatDate(selectedTask.dueDate) : 'No deadline'}</HighlightValue>
+                  <HighlightCaption>
+                    {selectedTask.dueDate ? formatDateTime(selectedTask.dueDate) : 'No due date was provided'}
+                  </HighlightCaption>
+                </DetailsHighlight>
+              </DetailsHero>
+
+              <DetailsSection>
+                <DetailsSectionTitle>Description</DetailsSectionTitle>
+                <FullDescription>
+                  {selectedTask.description?.trim() || 'No description was provided for this task.'}
+                </FullDescription>
+              </DetailsSection>
+
+              <DetailsSection>
+                <DetailsSectionTitle>Task information</DetailsSectionTitle>
+                <DetailsGrid>
+                  <DetailItem>
+                    <DetailLabel>Priority</DetailLabel>
+                    <DetailValue>
+                      <PriorityBadge priority={selectedTask.priority || 'Medium'}>
+                        {selectedTask.priority || 'Not specified'}
+                      </PriorityBadge>
+                    </DetailValue>
+                  </DetailItem>
+                  <DetailItem>
+                    <DetailLabel>Status</DetailLabel>
+                    <DetailValue>
+                      {selectedTask.completed
+                        ? 'Completed'
+                        : claimedTasks.has(selectedTask.id)
+                          ? 'Claimed'
+                          : 'Available'}
+                    </DetailValue>
+                  </DetailItem>
+                  <DetailItem>
+                    <DetailLabel>Created by</DetailLabel>
+                    <DetailValue>{selectedTask.creatorName || 'Anonymous'}</DetailValue>
+                  </DetailItem>
+                  <DetailItem>
+                    <DetailLabel>Created on</DetailLabel>
+                    <DetailValue>{formatDateTime(selectedTask.createdAt)}</DetailValue>
+                  </DetailItem>
+                  <DetailItem>
+                    <DetailLabel>Due date</DetailLabel>
+                    <DetailValue>{selectedTask.dueDate ? formatDateTime(selectedTask.dueDate) : 'No deadline'}</DetailValue>
+                  </DetailItem>
+                  <DetailItem>
+                    <DetailLabel>Reward type</DetailLabel>
+                    <DetailValue>
+                      {selectedTask.hasWeb3Reward
+                        ? (selectedTask.rewardToken ? 'On-chain · ERC-20' : 'On-chain · ETH')
+                        : selectedTask.rewardToken ? 'Platform token' : 'No crypto reward'}
+                    </DetailValue>
+                  </DetailItem>
+                  <DetailItem>
+                    <DetailLabel>Task ID</DetailLabel>
+                    <DetailValue>{selectedTask.id}</DetailValue>
+                  </DetailItem>
+                  {selectedTask.blockchainTaskId && (
+                    <DetailItem>
+                      <DetailLabel>Blockchain task ID</DetailLabel>
+                      <DetailValue>{selectedTask.blockchainTaskId}</DetailValue>
+                    </DetailItem>
+                  )}
+                </DetailsGrid>
+              </DetailsSection>
+
+              {selectedTask.tags?.length > 0 && (
+                <DetailsSection>
+                  <DetailsSectionTitle>Tags</DetailsSectionTitle>
+                  <TagsList>
+                    {selectedTask.tags.map((tag, index) => (
+                      <TagChip key={`${tag}-${index}`}>{tag}</TagChip>
+                    ))}
+                  </TagsList>
+                </DetailsSection>
+              )}
+
+              {selectedTask.hasWeb3Reward && (
+                <DetailsSection>
+                  <DetailsSectionTitle>Blockchain reward details</DetailsSectionTitle>
+                  <ChainInfo>
+                    <ChainInfoRow>
+                      <span>Network</span>
+                      <strong>Sepolia testnet</strong>
+                    </ChainInfoRow>
+                    <ChainInfoRow>
+                      <span>Reward asset</span>
+                      <strong>{selectedTask.rewardToken ? 'ERC-20 token' : 'Native ETH'}</strong>
+                    </ChainInfoRow>
+                    {selectedTask.rewardToken && (
+                      <ChainInfoRow>
+                        <span>Token address</span>
+                        <strong>{selectedTask.rewardToken}</strong>
+                      </ChainInfoRow>
+                    )}
+                    <ChainInfoRow>
+                      <span>Blockchain task ID</span>
+                      <strong>{selectedTask.blockchainTaskId || 'Not available'}</strong>
+                    </ChainInfoRow>
+                    {selectedTask.transactionHash && (
+                      <ChainInfoRow>
+                        <span>Creation transaction</span>
+                        <strong>{selectedTask.transactionHash}</strong>
+                      </ChainInfoRow>
+                    )}
+                    <HighlightCaption>
+                      The reward is managed by the RewardFlow escrow contract. Wallet transactions require an EVM wallet connected to Sepolia.
+                    </HighlightCaption>
+                  </ChainInfo>
+                </DetailsSection>
+              )}
+            </DetailsBody>
+
+            <DetailsFooter>
+              {!isAuthenticated ? (
+                <DetailsFooterButton
+                  onClick={() => {
+                    setSelectedTask(null);
+                    navigate('/login', { state: { from: { pathname: '/tasks' } } });
+                  }}
+                >
+                  Login to claim
+                </DetailsFooterButton>
+              ) : (
+                <>
+                  <DetailsFooterButton
+                    variant="outline"
+                    onClick={() => void handleClaimTask(selectedTask)}
+                    disabled={claimingTaskId === selectedTask.id || claimedTasks.has(selectedTask.id)}
+                  >
+                    {claimingTaskId === selectedTask.id
+                      ? 'Claiming…'
+                      : claimedTasks.has(selectedTask.id)
+                        ? 'Already claimed'
+                        : 'Claim task'}
+                  </DetailsFooterButton>
+                  <DetailsFooterButton
+                    variant="secondary"
+                    onClick={() => void handleCompleteTask(selectedTask)}
+                  >
+                    Complete task
+                  </DetailsFooterButton>
+                </>
+              )}
+            </DetailsFooter>
+          </DetailsDialog>
+        </DetailsOverlay>,
+        document.body
       )}
     </TasksContainer>
   );

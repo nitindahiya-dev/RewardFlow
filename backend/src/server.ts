@@ -2,6 +2,7 @@
 import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
+import path from 'path';
 import bcrypt from 'bcrypt';
 import speakeasy from 'speakeasy';
 import * as QRCode from 'qrcode';
@@ -12,7 +13,7 @@ import prisma from './config/database';
 import { verifySignature, generateNonce } from './utils/web3';
 import { generateToken } from './utils/jwt';
 
-dotenv.config();
+dotenv.config({ path: path.resolve(__dirname, '../.env') });
 
 // ---------------------------------------------------------------------------
 // RewardFlow TaskManager escrow verification (read-only; no server private key)
@@ -67,6 +68,10 @@ async function verifyTaskManagerTransaction(
     throw new Error('The account does not have a valid linked wallet address.');
   }
   const { provider, contract, contractAddress } = getTaskManagerReadContract();
+  const network = await provider.getNetwork();
+  if (network.chainId !== 11155111n) {
+    throw new Error(`Backend RPC is connected to chain ${network.chainId.toString()}, not Sepolia (11155111).`);
+  }
   const [transaction, receipt] = await Promise.all([
     provider.getTransaction(transactionHash),
     provider.getTransactionReceipt(transactionHash),
@@ -117,10 +122,10 @@ const corsOptions = {
       "http://localhost:5173",
       "http://localhost:3000"
     ];
-    
+
     // Allow requests with no origin (like mobile apps or curl requests)
     if (!origin) return callback(null, true);
-    
+
     if (allowedOrigins.some(allowed => origin.includes(allowed.replace(/^https?:\/\//, '')))) {
       callback(null, true);
     } else {
@@ -286,7 +291,7 @@ const nonceStore: Map<string, { nonce: string; expiresAt: number }> = new Map();
 const NONCE_EXPIRY = 5 * 60 * 1000; // 5 minutes
 
 app.get('/api/health', (req: Request, res: Response) => {
-    res.json({message : 'Server is healthy' });
+  res.json({ message: 'Server is healthy' });
 })
 
 // Auth routes
@@ -364,11 +369,11 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     if (!email || typeof email !== 'string' || email.trim() === '') {
       return res.status(400).json({ error: 'Email is required' });
     }
-    
+
     if (!password || typeof password !== 'string' || password.trim() === '') {
       return res.status(400).json({ error: 'Password is required' });
     }
-    
+
     // Trim whitespace
     const trimmedEmail = email.trim();
     const trimmedPassword = password.trim();
@@ -399,7 +404,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       // Check if account is locked
       if (user.mfaLockedUntil && user.mfaLockedUntil > new Date()) {
         const minutesLeft = Math.ceil((user.mfaLockedUntil.getTime() - Date.now()) / 60000);
-        return res.status(423).json({ 
+        return res.status(423).json({
           error: `Account locked due to too many failed attempts. Try again in ${minutesLeft} minute(s).`,
           mfaRequired: false,
         });
@@ -536,7 +541,7 @@ app.post('/api/auth/mfa/verify', async (req: Request, res: Response) => {
     // Check if account is locked
     if (user.mfaLockedUntil && user.mfaLockedUntil > new Date()) {
       const minutesLeft = Math.ceil((user.mfaLockedUntil.getTime() - Date.now()) / 60000);
-      return res.status(423).json({ 
+      return res.status(423).json({
         error: `Account locked due to too many failed attempts. Try again in ${minutesLeft} minute(s).`,
       });
     }
@@ -579,11 +584,11 @@ app.post('/api/auth/mfa/verify', async (req: Request, res: Response) => {
 
       const attemptsLeft = maxAttempts - newAttempts;
       if (attemptsLeft > 0) {
-        return res.status(401).json({ 
+        return res.status(401).json({
           error: `Invalid code. ${attemptsLeft} attempt(s) remaining.`,
         });
       } else {
-        return res.status(423).json({ 
+        return res.status(423).json({
           error: 'Too many failed attempts. Account locked for 15 minutes.',
         });
       }
@@ -699,11 +704,11 @@ app.post('/api/auth/web3-verify', async (req: Request, res: Response) => {
     if (!walletAddress || typeof walletAddress !== 'string' || walletAddress.trim() === '') {
       return res.status(400).json({ error: 'Wallet address is required' });
     }
-    
+
     if (!signature || typeof signature !== 'string' || signature.trim() === '') {
       return res.status(400).json({ error: 'Signature is required' });
     }
-    
+
     if (!nonce || typeof nonce !== 'string' || nonce.trim() === '') {
       return res.status(400).json({ error: 'Nonce is required' });
     }
@@ -798,32 +803,32 @@ app.post('/api/auth/web3-verify', async (req: Request, res: Response) => {
     });
   } catch (error: any) {
     console.error('Web3 verify error:', error);
-    
+
     // Handle Prisma errors
     if (error.code === 'P2002') {
       return res.status(400).json({ error: 'Wallet address is already linked to another account' });
     }
-    
+
     // Handle database connection errors (Supabase tenant issues)
     if (error.message?.includes('Tenant or user not found') || error.cause?.message?.includes('Tenant or user not found')) {
       console.error('Database tenant error - this may indicate a Supabase configuration issue');
-      return res.status(500).json({ 
+      return res.status(500).json({
         error: 'Database connection error. Please check server configuration.',
         details: 'Tenant or user context not found'
       });
     }
-    
+
     // Handle other Prisma errors
     if (error.code && error.code.startsWith('P')) {
       console.error('Prisma error:', error.code, error.message);
-      return res.status(500).json({ 
+      return res.status(500).json({
         error: 'Database error occurred',
-        details: error.message 
+        details: error.message
       });
     }
 
     // Generic error response
-    res.status(500).json({ 
+    res.status(500).json({
       error: 'Internal server error',
       details: process.env.NODE_ENV === 'development' ? error.message : undefined
     });
@@ -836,7 +841,7 @@ app.get('/api/tasks/public', async (req: Request, res: Response) => {
   try {
     // Get all non-completed tasks, ordered by creation date
     const tasks = await prisma.task.findMany({
-      where: { 
+      where: {
         completed: false, // Only show available tasks
       },
       include: {
@@ -945,10 +950,10 @@ app.get('/api/tasks/search', async (req: Request, res: Response) => {
     const rankedTasks = tasks.sort((a: any, b: any) => {
       const aTitleMatch = a.title.toLowerCase().includes(searchQuery.toLowerCase());
       const bTitleMatch = b.title.toLowerCase().includes(searchQuery.toLowerCase());
-      
+
       if (aTitleMatch && !bTitleMatch) return -1;
       if (!aTitleMatch && bTitleMatch) return 1;
-      
+
       return 0;
     });
 
@@ -1004,6 +1009,16 @@ app.post('/api/tasks', async (req: Request, res: Response) => {
       if (!escrowEvent) {
         return res.status(400).json({ error: 'TaskCreated was found, but the escrow deposit event is missing.' });
       }
+      const escrowMatchesTask =
+        BigInt(escrowEvent.args[2]) === BigInt(verified.chainTask[3]) &&
+        BigInt(escrowEvent.args[3]) === BigInt(verified.chainTask[5]) &&
+        BigInt(escrowEvent.args[4]) === BigInt(verified.chainTask[4]) &&
+        BigInt(escrowEvent.args[5]) === BigInt(verified.chainTask[6]) &&
+        normalizeWalletAddress(String(escrowEvent.args[6])) === normalizeWalletAddress(String(verified.chainTask[7])) &&
+        normalizeWalletAddress(String(escrowEvent.args[1])) === normalizeWalletAddress(String(verified.chainTask[11]));
+      if (!escrowMatchesTask) {
+        return res.status(400).json({ error: 'Escrow event values do not match the on-chain task record.' });
+      }
       if (![0, 1].includes(Number(verified.chainTask[8]))) {
         return res.status(400).json({ error: 'The newly created on-chain task is not in an active state.' });
       }
@@ -1040,10 +1055,10 @@ app.post('/api/tasks', async (req: Request, res: Response) => {
 app.put('/api/tasks/:id', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const { 
-      title, 
-      description, 
-      completed, 
+    const {
+      title,
+      description,
+      completed,
       dueDate,
       priority,
       assignee,
@@ -1148,10 +1163,22 @@ app.post('/api/tasks/:id/claim', async (req: Request, res: Response) => {
       const verified = await verifyTaskManagerTransaction(
         transactionHash, 'TaskClaimed', existingTask.blockchainTaskId, user.walletAddress
       );
+
+      // Expanded verification with named variables for clarity
+      const chainTask = verified.chainTask as any;
+      const userWallet = normalizeWalletAddress(user.walletAddress);
       const eventAssignee = normalizeWalletAddress(String(verified.event.args[1]));
-      const chainAssignee = normalizeWalletAddress(String(verified.chainTask[2]));
-      if (eventAssignee !== normalizeWalletAddress(user.walletAddress) || chainAssignee !== eventAssignee || Number(verified.chainTask[8]) !== 1) {
-        return res.status(400).json({ error: 'On-chain task claim does not match the claiming account.' });
+      const chainAssignee = normalizeWalletAddress(String(chainTask[2]));
+      const chainStatus = Number(chainTask[8]);
+
+      if (
+        eventAssignee !== userWallet ||
+        chainAssignee !== eventAssignee ||
+        chainStatus !== 1
+      ) {
+        return res.status(400).json({
+          error: 'On-chain task claim does not match the claiming account.',
+        });
       }
     }
 
@@ -1205,8 +1232,18 @@ app.patch('/api/tasks/:id/complete', async (req: Request, res: Response) => {
       const distributionEvent = findTaskManagerEvent(
         verified.receipt, 'RewardDistributed', existingTask.blockchainTaskId, verified.contractAddress
       );
-      if (!distributionEvent || normalizeWalletAddress(String(distributionEvent.args[1])) !== eventAssignee) {
-        return res.status(400).json({ error: 'Reward distribution event is missing or does not match the assignee.' });
+      const distributionMatchesTask = distributionEvent !== null &&
+        normalizeWalletAddress(String(distributionEvent.args[1])) === eventAssignee &&
+        normalizeWalletAddress(String(distributionEvent.args[2])) === normalizeWalletAddress(String(verified.chainTask[7])) &&
+        normalizeWalletAddress(String(distributionEvent.args[3])) === normalizeWalletAddress(String(verified.chainTask[11])) &&
+        BigInt(distributionEvent.args[4]) === BigInt(verified.chainTask[3]) &&
+        BigInt(distributionEvent.args[5]) === BigInt(verified.chainTask[5]) &&
+        BigInt(distributionEvent.args[6]) === BigInt(verified.chainTask[4]);
+
+      if (!distributionMatchesTask) {
+        return res.status(400).json({
+          error: 'Reward distribution event does not match the escrow amounts or fee snapshot.'
+        });
       }
       completionTxHash = transactionHash;
       finalBadgeTokenId = verified.event.args[3]?.toString() || null;
@@ -1438,11 +1475,11 @@ app.put('/api/users/:userId/profile', async (req: Request, res: Response) => {
 // Error handling middleware
 app.use((err: any, req: Request, res: Response, next: NextFunction) => {
   console.error('Error:', err);
-  
+
   if (err.name === 'PayloadTooLargeError' || err.type === 'entity.too.large') {
     return res.status(413).json({ error: 'Request payload too large. Maximum size is 10MB. Please use a smaller image.' });
   }
-  
+
   res.status(500).json({ error: err.message || 'Something went wrong!' });
 });
 
@@ -1452,5 +1489,5 @@ app.use((req: Request, res: Response) => {
 });
 
 httpServer.listen(PORT, () => {
-    console.log(`Server is running at port ${PORT}`);
+  console.log(`Server is running at port ${PORT}`);
 });

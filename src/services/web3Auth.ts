@@ -1,4 +1,11 @@
-import { connectWallet, signMessage, WalletType } from '../utils/wallet';
+// src/services/web3Auth.ts
+import { ethers } from 'ethers';
+import {
+  connectWallet,
+  signMessage,
+  type WalletType,
+  type Eip1193Provider,
+} from '../utils/wallet';
 import { API_ENDPOINTS } from '../config/api';
 
 interface NonceResponse {
@@ -16,72 +23,116 @@ interface Web3VerifyResponse {
   };
 }
 
+const readApiError = async (response: Response, fallback: string): Promise<string> => {
+  try {
+    const data = await response.json();
+    return typeof data?.error === 'string' ? data.error : fallback;
+  } catch {
+    return fallback;
+  }
+};
+
 /**
- * Request a nonce from the backend for authentication
+ * Request a one-time nonce from the backend.
  */
 export const requestNonce = async (walletAddress: string): Promise<string> => {
   const response = await fetch(API_ENDPOINTS.AUTH.WEB3_NONCE, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
     body: JSON.stringify({ walletAddress }),
   });
 
   if (!response.ok) {
-    const errorData = await response.json();
-    throw new Error(errorData.error || 'Failed to request nonce');
+    throw new Error(await readApiError(response, 'Failed to request authentication nonce.'));
   }
 
-  const data: NonceResponse = await response.json();
+  const data = await response.json() as NonceResponse;
+  if (!data?.nonce || typeof data.nonce !== 'string') {
+    throw new Error('The authentication server returned an invalid nonce.');
+  }
+
   return data.nonce;
 };
 
 /**
- * Verify signature and authenticate user
+ * Verify the wallet signature and authenticate the user.
  */
 export const verifyWeb3Auth = async (
   walletAddress: string,
   signature: string,
-  nonce: string
+  nonce: string,
 ): Promise<Web3VerifyResponse> => {
   const response = await fetch(API_ENDPOINTS.AUTH.WEB3_VERIFY, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
     body: JSON.stringify({ walletAddress, signature, nonce }),
   });
 
   if (!response.ok) {
-    const errorData = await response.json();
-    throw new Error(errorData.error || 'Failed to verify signature');
+    throw new Error(await readApiError(response, 'Failed to verify wallet signature.'));
   }
 
-  return response.json();
+  return response.json() as Promise<Web3VerifyResponse>;
 };
 
 /**
- * Complete Web3 authentication flow
+ * IMPORTANT:
+ * This message must remain byte-for-byte identical to the message created
+ * by backend/src/server.ts in POST /api/auth/web3-verify:
+ *
+ *   const message = `Sign in to TaskManager\n\nNonce: ${nonce}`;
+ *
+ * Do not add the wallet address or change "TaskManager" unless the backend
+ * verification message is updated to the same exact format.
+ */
+export const createWalletAuthMessage = (nonce: string): string =>
+  `Sign in to TaskManager\n\nNonce: ${nonce}`;
+
+/**
+ * Complete EVM wallet authentication using the exact wallet selected in the modal.
  */
 export const authenticateWithWallet = async (
-  walletType: WalletType
-): Promise<{ token: string; user: any; walletAddress: string }> => {
-  // Step 1: Connect wallet
-  const connection = await connectWallet(walletType);
-  if (!connection) {
-    throw new Error('Failed to connect wallet');
-  }
-
+  walletType: WalletType,
+  selectedProvider?: Eip1193Provider,
+): Promise<{
+  token: string;
+  user: Web3VerifyResponse['user'];
+  walletAddress: string;
+}> => {
+  // Connect using the exact EIP-1193 provider chosen in the wallet selector.
+  const connection = await connectWallet(walletType, selectedProvider);
   const { address, signer } = connection;
 
-  // Step 2: Request nonce from backend
+  // 1. Request a fresh backend nonce.
   const nonce = await requestNonce(address);
 
-  // Step 3: Create message to sign
-  const message = `Sign in to TaskManager\n\nNonce: ${nonce}`;
-
-  // Step 4: Sign message
+  // 2. Sign the exact message expected by the current backend.
+  const message = createWalletAuthMessage(nonce);
   const signature = await signMessage(signer, message);
 
-  // Step 5: Verify with backend
+  // 3. Locally recover the signer before sending the request.
+  // This catches a provider/account mismatch on the client side.
+  let recoveredAddress: string;
+  try {
+    recoveredAddress = ethers.getAddress(ethers.verifyMessage(message, signature));
+  } catch {
+    throw new Error('The selected wallet returned an invalid message signature. Please reconnect and try again.');
+  }
+
+  if (recoveredAddress.toLowerCase() !== address.toLowerCase()) {
+    throw new Error(
+      `The selected wallet signed with a different account (${recoveredAddress}) than the connected account (${address}). Reconnect the intended wallet.`
+    );
+  }
+
+  // 4. Verify with backend using the same nonce, message signature and address.
   const result = await verifyWeb3Auth(address, signature, nonce);
+
+  if (!result?.token || !result?.user) {
+    throw new Error('The authentication server returned an incomplete login response.');
+  }
 
   return {
     token: result.token,
@@ -89,4 +140,3 @@ export const authenticateWithWallet = async (
     walletAddress: address,
   };
 };
-

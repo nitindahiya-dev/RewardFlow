@@ -4,7 +4,8 @@ import { useNavigate } from 'react-router-dom';
 import styled from 'styled-components';
 import { Button } from './Button';
 import { WalletSelectModal } from './WalletSelectModal';
-import { WalletProvider, WalletType, getAvailableWallets } from '../../utils/wallet';
+import type { Eip1193Provider as SelectedWalletProvider } from './WalletSelectModal';
+import type { WalletType } from '../../utils/wallet';
 import { authenticateWithWallet } from '../../services/web3Auth';
 import { useAppDispatch } from '../../store/hooks';
 import { loginWithWallet } from '../../store/slices/authSlice';
@@ -23,71 +24,64 @@ interface ConnectWalletProps {
   onSuccess?: () => void;
 }
 
-export const ConnectWallet = ({ variant = 'primary', fullWidth = false, onSuccess }: ConnectWalletProps) => {
+const readableError = (error: unknown): string => {
+  const message = error instanceof Error ? error.message : 'Failed to connect wallet.';
+  if (/user rejected|request rejected|rejected by user/i.test(message)) {
+    return 'Connection was cancelled in your wallet.';
+  }
+  return message;
+};
+
+export const ConnectWallet = ({
+  variant = 'primary',
+  fullWidth = false,
+  onSuccess,
+}: ConnectWalletProps) => {
   const [showModal, setShowModal] = useState(false);
   const [isConnecting, setIsConnecting] = useState(false);
   const dispatch = useAppDispatch();
   const navigate = useNavigate();
   const { showToast } = useToast();
 
-  const handleConnect = () => {
-    const availableWallets = getAvailableWallets();
-    const hasAnyWallet = availableWallets.some(w => w.isAvailable) || availableWallets.some(w => w.type === 'walletconnect');
-    
-    if (!hasAnyWallet) {
-      showToast('No wallet detected. Please install MetaMask or Coinbase Wallet.', 'error');
-      return;
-    }
+  // Let EIP-6963 discovery in the modal choose the provider. Do not inspect
+  // window.ethereum here because it may belong to a different extension.
+  const handleConnect = () => setShowModal(true);
 
-    setShowModal(true);
-  };
-
-  const handleWalletSelect = async (walletType: WalletType) => {
-    setShowModal(false);
+  const handleWalletSelect = async (
+    selectedType: string,
+    selectedProvider?: SelectedWalletProvider,
+    walletName?: string,
+  ): Promise<void> => {
+    if (isConnecting) return;
     setIsConnecting(true);
 
     try {
-      // Authenticate with wallet
-      const result = await authenticateWithWallet(walletType);
+      const result = await authenticateWithWallet(
+        selectedType as WalletType,
+        selectedProvider as SelectedWalletProvider | undefined,
+      );
 
-      // Dispatch Redux action to store user data
       await dispatch(loginWithWallet({
         user: result.user,
         token: result.token,
         walletAddress: result.walletAddress,
       }));
 
-      showToast('Wallet connected successfully!', 'success');
-      
-      // Call onSuccess callback if provided
-      if (onSuccess) {
-        onSuccess();
-      } else {
-        // Redirect to dashboard
-        navigate('/tasks');
-      }
-    } catch (error: any) {
+      setShowModal(false);
+      showToast(`${walletName || 'Wallet'} connected successfully!`, 'success');
+      if (onSuccess) onSuccess();
+      else navigate('/tasks');
+    } catch (error) {
       console.error('Wallet connection error:', error);
-      
-      let errorMessage = 'Failed to connect wallet';
-      if (error.message.includes('rejected')) {
-        errorMessage = 'Connection was rejected';
-      } else if (error.message.includes('not available')) {
-        errorMessage = 'Wallet is not available';
-      } else if (error.message) {
-        errorMessage = error.message;
-      }
-      
-      showToast(errorMessage, 'error');
+      // Rethrow so the modal can render an actionable inline error.
+      throw new Error(readableError(error));
     } finally {
       setIsConnecting(false);
     }
   };
 
   const handleCloseModal = () => {
-    if (!isConnecting) {
-      setShowModal(false);
-    }
+    if (!isConnecting) setShowModal(false);
   };
 
   return (
@@ -98,9 +92,9 @@ export const ConnectWallet = ({ variant = 'primary', fullWidth = false, onSucces
         onClick={handleConnect}
         disabled={isConnecting}
       >
-        {isConnecting ? 'Connecting...' : '🔗 Connect Wallet'}
+        {isConnecting ? 'Connecting…' : '🔗 Connect Wallet'}
       </ConnectWalletButton>
-      
+
       {showModal && (
         <WalletSelectModal
           onSelect={handleWalletSelect}
@@ -111,3 +105,4 @@ export const ConnectWallet = ({ variant = 'primary', fullWidth = false, onSucces
   );
 };
 
+export default ConnectWallet;
