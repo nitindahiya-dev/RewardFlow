@@ -910,7 +910,28 @@ export const PublicTasks = () => {
             return;
           }
           if (blockchainStatus === 2) {
-            showToast('This task has already been completed on the blockchain.', 'info');
+            // The chain may already be complete while the previous API sync
+            // failed. Backend discovers/verifies the existing event; no new tx.
+            const syncResponse = await fetch(API_ENDPOINTS.TASKS.COMPLETE(task.id), {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ userId: user.id }),
+            });
+
+            if (!syncResponse.ok) {
+              const contentType = syncResponse.headers.get('content-type');
+              const syncError = contentType?.includes('application/json')
+                ? await syncResponse.json()
+                : null;
+              throw new Error(syncError?.error || 'Could not synchronize the completed blockchain task.');
+            }
+
+            const refreshed = await fetch(API_ENDPOINTS.TASKS.PUBLIC);
+            if (refreshed.ok) {
+              setTasks(await refreshed.json());
+            }
+            setSelectedTask(null);
+            showToast('On-chain completion verified. RewardFlow task record synchronized.', 'success');
             return;
           }
           if (blockchainStatus === 3) {
@@ -972,6 +993,7 @@ export const PublicTasks = () => {
             const data = await response.json();
             setTasks(data);
           }
+          setSelectedTask(null);
         } catch (contractError: any) {
           console.error('Contract complete error:', contractError);
           showToast(`Failed to complete task: ${contractError.message}`, 'error');

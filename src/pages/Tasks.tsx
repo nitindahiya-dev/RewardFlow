@@ -106,6 +106,24 @@ const TaskActions = styled.div`
   }
 `;
 
+
+const CompletedBadge = styled.span`
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  align-self: flex-start;
+  padding: 7px 11px;
+  border: 1px solid rgba(34, 197, 94, 0.28);
+  border-radius: 999px;
+  color: #4ade80;
+  background: rgba(34, 197, 94, 0.10);
+  font-size: 11px;
+  line-height: 1.2;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+`;
+
+
 const TaskDescription = styled.p`
   margin: 0 0 ${({ theme }) => theme.spacing.md} 0;
   color: ${({ theme }) => theme.colors.textLight};
@@ -1706,20 +1724,27 @@ export const Tasks = () => {
                     ? highlightText(task.title, searchInput.trim())
                     : task.title}
                 </TaskTitle>
-                <TaskActions>
-                  <Button size="sm" variant="outline" onClick={(e) => {
-                    e.stopPropagation();
-                    handleEdit(task);
-                  }}>
-                    Edit
-                  </Button>
-                  <Button size="sm" variant="danger" onClick={(e) => {
-                    e.stopPropagation();
-                    handleDeleteClick(task.id);
-                  }}>
-                    {task.hasWeb3Reward ? 'Cancel / Refund' : 'Delete'}
-                  </Button>
-                </TaskActions>
+                {task.completed ? (
+                  <CompletedBadge>
+                    <span aria-hidden="true">✓</span>
+                    Completed
+                  </CompletedBadge>
+                ) : (
+                  <TaskActions>
+                    <Button size="sm" variant="outline" onClick={(e) => {
+                      e.stopPropagation();
+                      handleEdit(task);
+                    }}>
+                      Edit
+                    </Button>
+                    <Button size="sm" variant="danger" onClick={(e) => {
+                      e.stopPropagation();
+                      handleDeleteClick(task.id);
+                    }}>
+                      {task.hasWeb3Reward ? 'Cancel / Refund' : 'Delete'}
+                    </Button>
+                  </TaskActions>
+                )}
               </TaskHeader>
               <TaskDescription>
                 {showSearchResults && searchInput.trim().length >= 2 && task.description
@@ -1743,6 +1768,7 @@ export const Tasks = () => {
                   <Checkbox
                     type="checkbox"
                     checked={task.completed}
+                    disabled={Boolean(task.completed && task.hasWeb3Reward)}
                     onChange={(e) => {
                       e.stopPropagation();
                       handleToggleComplete(task);

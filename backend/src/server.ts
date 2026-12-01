@@ -19,7 +19,7 @@ dotenv.config({ path: path.resolve(__dirname, '../.env') });
 // RewardFlow TaskManager escrow verification (read-only; no server private key)
 // ---------------------------------------------------------------------------
 const TASK_MANAGER_VERIFICATION_ABI = [
-  "function tasks(uint256 taskId) view returns (uint256 id,address creator,address assignee,uint256 rewardAmount,uint256 platformFeeAmount,uint256 workerRewardAmount,uint256 feeBps,address feeRecipient,uint8 status,uint256 createdAt,uint256 dueDate,address rewardToken,bool badgeMinted,bool rewardReleased)",
+  "function tasks(uint256 taskId) view returns (uint256 id,string title,string description,address creator,address assignee,uint256 rewardAmount,uint256 platformFeeAmount,uint256 workerRewardAmount,uint256 feeBps,address feeRecipient,uint8 status,uint256 createdAt,uint256 dueDate,address rewardToken,bool badgeMinted,bool rewardReleased)",
   "event TaskCreated(uint256 indexed taskId,address indexed creator,uint256 rewardAmount,bool isOpenForClaiming)",
   "event TaskRewardEscrowed(uint256 indexed taskId,address indexed token,uint256 grossAmount,uint256 workerAmount,uint256 platformFee,uint256 feeBps,address indexed feeRecipient)",
   "event TaskClaimed(uint256 indexed taskId,address indexed assignee)",
@@ -1000,7 +1000,7 @@ app.post('/api/tasks', async (req: Request, res: Response) => {
       );
       const taskCreator = normalizeWalletAddress(String(verified.event.args[1]));
       const storedCreator = normalizeWalletAddress(String(user.walletAddress));
-      if (taskCreator !== storedCreator || normalizeWalletAddress(String(verified.chainTask[1])) !== storedCreator) {
+      if (taskCreator !== storedCreator || normalizeWalletAddress(String(verified.chainTask.creator)) !== storedCreator) {
         return res.status(403).json({ error: 'The on-chain task creator does not match your account wallet.' });
       }
       const escrowEvent = findTaskManagerEvent(
@@ -1010,16 +1010,16 @@ app.post('/api/tasks', async (req: Request, res: Response) => {
         return res.status(400).json({ error: 'TaskCreated was found, but the escrow deposit event is missing.' });
       }
       const escrowMatchesTask =
-        BigInt(escrowEvent.args[2]) === BigInt(verified.chainTask[3]) &&
-        BigInt(escrowEvent.args[3]) === BigInt(verified.chainTask[5]) &&
-        BigInt(escrowEvent.args[4]) === BigInt(verified.chainTask[4]) &&
-        BigInt(escrowEvent.args[5]) === BigInt(verified.chainTask[6]) &&
-        normalizeWalletAddress(String(escrowEvent.args[6])) === normalizeWalletAddress(String(verified.chainTask[7])) &&
-        normalizeWalletAddress(String(escrowEvent.args[1])) === normalizeWalletAddress(String(verified.chainTask[11]));
+        BigInt(escrowEvent.args[2]) === BigInt(verified.chainTask.rewardAmount) &&
+        BigInt(escrowEvent.args[3]) === BigInt(verified.chainTask.workerRewardAmount) &&
+        BigInt(escrowEvent.args[4]) === BigInt(verified.chainTask.platformFeeAmount) &&
+        BigInt(escrowEvent.args[5]) === BigInt(verified.chainTask.feeBps) &&
+        normalizeWalletAddress(String(escrowEvent.args[6])) === normalizeWalletAddress(String(verified.chainTask.feeRecipient)) &&
+        normalizeWalletAddress(String(escrowEvent.args[1])) === normalizeWalletAddress(String(verified.chainTask.rewardToken));
       if (!escrowMatchesTask) {
         return res.status(400).json({ error: 'Escrow event values do not match the on-chain task record.' });
       }
-      if (![0, 1].includes(Number(verified.chainTask[8]))) {
+      if (![0, 1].includes(Number(verified.chainTask.status))) {
         return res.status(400).json({ error: 'The newly created on-chain task is not in an active state.' });
       }
     }
@@ -1168,8 +1168,8 @@ app.post('/api/tasks/:id/claim', async (req: Request, res: Response) => {
       const chainTask = verified.chainTask as any;
       const userWallet = normalizeWalletAddress(user.walletAddress);
       const eventAssignee = normalizeWalletAddress(String(verified.event.args[1]));
-      const chainAssignee = normalizeWalletAddress(String(chainTask[2]));
-      const chainStatus = Number(chainTask[8]);
+      const chainAssignee = normalizeWalletAddress(String(chainTask.assignee));
+      const chainStatus = Number(chainTask.status);
 
       if (
         eventAssignee !== userWallet ||
@@ -1195,58 +1195,151 @@ app.post('/api/tasks/:id/claim', async (req: Request, res: Response) => {
 });
 
 // PATCH /api/tasks/:id/complete - Complete a task
+// For Web3 tasks, on-chain completion is authoritative. If the original
+// frontend sync failed, transactionHash can be omitted: the server verifies
+// the final TaskManager task state directly. It does not scan historical logs.
 app.patch('/api/tasks/:id/complete', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const { userId, transactionHash } = req.body;
     if (!userId) return res.status(400).json({ error: 'User ID is required' });
 
-    const existingTask = await prisma.task.findUnique({ where: { id }, include: { user: true } });
+    const existingTask = await prisma.task.findUnique({ where: { id } });
     if (!existingTask) return res.status(404).json({ error: 'Task not found' });
-    if (existingTask.completed) return res.status(409).json({ error: 'Task is already completed.' });
+
+    // Idempotent retry: repeated sync calls don't undo or duplicate completion.
+    if (existingTask.completed) {
+      return res.status(200).json(existingTask);
+    }
 
     let completionTxHash: string | null = null;
     let finalBadgeTokenId: string | null = null;
+    let verifiedAssigneeUserId: string | null = null;
 
     if (existingTask.hasWeb3Reward) {
-      if (!existingTask.blockchainTaskId || !transactionHash) {
-        return res.status(400).json({ error: 'A wallet-signed completion transaction is required for Web3 tasks.' });
+      if (!existingTask.blockchainTaskId) {
+        return res.status(400).json({ error: 'This Web3 task has no blockchain task ID.' });
       }
-      if (existingTask.assignee !== userId) {
-        return res.status(403).json({ error: 'Only the assigned account can complete this task.' });
-      }
+
       const user = await prisma.user.findUnique({ where: { id: userId } });
-      if (!user?.walletAddress) return res.status(400).json({ error: 'The completing account must have a linked wallet.' });
-
-      const verified = await verifyTaskManagerTransaction(
-        transactionHash, 'TaskCompleted', existingTask.blockchainTaskId, user.walletAddress
-      );
-      const eventAssignee = normalizeWalletAddress(String(verified.event.args[1]));
-      const chainAssignee = normalizeWalletAddress(String(verified.chainTask[2]));
-      if (eventAssignee !== normalizeWalletAddress(user.walletAddress) || chainAssignee !== eventAssignee) {
-        return res.status(400).json({ error: 'Completion was not signed by the on-chain task assignee.' });
+      if (!user?.walletAddress) {
+        return res.status(400).json({ error: 'The completing account must have a linked wallet.' });
       }
-      if (Number(verified.chainTask[8]) !== 2 || verified.chainTask[13] !== true) {
-        return res.status(400).json({ error: 'On-chain escrow is not in the completed/released state.' });
-      }
-      const distributionEvent = findTaskManagerEvent(
-        verified.receipt, 'RewardDistributed', existingTask.blockchainTaskId, verified.contractAddress
-      );
-      const distributionMatchesTask = distributionEvent !== null &&
-        normalizeWalletAddress(String(distributionEvent.args[1])) === eventAssignee &&
-        normalizeWalletAddress(String(distributionEvent.args[2])) === normalizeWalletAddress(String(verified.chainTask[7])) &&
-        normalizeWalletAddress(String(distributionEvent.args[3])) === normalizeWalletAddress(String(verified.chainTask[11])) &&
-        BigInt(distributionEvent.args[4]) === BigInt(verified.chainTask[3]) &&
-        BigInt(distributionEvent.args[5]) === BigInt(verified.chainTask[5]) &&
-        BigInt(distributionEvent.args[6]) === BigInt(verified.chainTask[4]);
 
-      if (!distributionMatchesTask) {
-        return res.status(400).json({
-          error: 'Reward distribution event does not match the escrow amounts or fee snapshot.'
+      const normalizedUserWallet = normalizeWalletAddress(user.walletAddress);
+      const { provider, contract, contractAddress } = getTaskManagerReadContract();
+      const network = await provider.getNetwork();
+      if (network.chainId !== 11155111n) {
+        return res.status(503).json({
+          error: `Backend RPC is connected to chain ${network.chainId.toString()}, not Sepolia (11155111).`,
         });
       }
-      completionTxHash = transactionHash;
-      finalBadgeTokenId = verified.event.args[3]?.toString() || null;
+
+      // Read the current task state directly. Do NOT scan historical logs from
+      // block zero: Alchemy's free tier limits eth_getLogs to a 10-block range.
+      // The TaskManager contract only reaches Completed/rewardReleased after
+      // its completeTask() call has atomically paid worker + treasury and
+      // emitted RewardDistributed + TaskCompleted.
+      const chainTask = await contract.tasks(BigInt(existingTask.blockchainTaskId));
+      // tasks() is Solidity's autogenerated mapping getter. Its ABI omits only
+      // the dynamic title and description fields; named outputs below are stable.
+      const onChainTaskId = BigInt(chainTask.id);
+      const chainAssigneeAddress = String(chainTask.assignee);
+      const chainAssignee = normalizeWalletAddress(chainAssigneeAddress);
+      const chainStatus = Number(chainTask.status);
+      const rewardAmount = BigInt(chainTask.rewardAmount);
+      const platformFeeAmount = BigInt(chainTask.platformFeeAmount);
+      const workerRewardAmount = BigInt(chainTask.workerRewardAmount);
+      const feeBps = BigInt(chainTask.feeBps);
+      const feeRecipient = normalizeWalletAddress(String(chainTask.feeRecipient));
+      const rewardReleased = Boolean(chainTask.rewardReleased);
+
+      if (onChainTaskId !== BigInt(existingTask.blockchainTaskId)) {
+        return res.status(404).json({ error: 'The blockchain task ID does not exist in the configured TaskManager contract.' });
+      }
+
+      console.log('[Completion sync identity check]', {
+        requestUserId: userId,
+        databaseWallet: user.walletAddress,
+        onChainAssignee: chainAssigneeAddress,
+        normalizedDatabaseWallet: normalizedUserWallet,
+        walletsMatch: chainAssignee === normalizedUserWallet,
+      });
+
+      if (chainAssignee !== normalizedUserWallet) {
+        return res.status(403).json({
+          error: 'The completed escrow belongs to a different wallet. Connect the wallet assigned to this task.',
+        });
+      }
+
+      if (chainStatus !== 2 || !rewardReleased) {
+        return res.status(409).json({
+          error: 'The on-chain escrow is not in the completed and reward-released state.',
+        });
+      }
+
+      // Validate the on-chain payout snapshot without an eth_getLogs history scan.
+      const expectedFee = (rewardAmount * feeBps) / 10000n;
+      const distributionStateMatches =
+        rewardAmount === workerRewardAmount + platformFeeAmount &&
+        platformFeeAmount === expectedFee &&
+        feeRecipient !== normalizeWalletAddress(ethers.ZeroAddress);
+
+      if (!distributionStateMatches) {
+        return res.status(409).json({
+          error: 'The completed escrow payout values do not match the stored on-chain fee snapshot.',
+        });
+      }
+
+      // If the browser supplied the completion transaction hash, additionally
+      // verify its receipt and TaskCompleted/RewardDistributed logs. Recovery
+      // requests omit the hash and use the verified final contract state above.
+      if (typeof transactionHash === 'string' && transactionHash.trim()) {
+        const verified = await verifyTaskManagerTransaction(
+          transactionHash.trim(),
+          'TaskCompleted',
+          existingTask.blockchainTaskId,
+          user.walletAddress
+        );
+
+        const eventAssignee = normalizeWalletAddress(String(verified.event.args[1]));
+        if (eventAssignee !== normalizedUserWallet) {
+          return res.status(403).json({ error: 'The completion transaction does not belong to the assigned wallet.' });
+        }
+
+        const distributionEvent = findTaskManagerEvent(
+          verified.receipt,
+          'RewardDistributed',
+          existingTask.blockchainTaskId,
+          verified.contractAddress
+        );
+
+        const distributionMatchesTask = distributionEvent !== null &&
+          normalizeWalletAddress(String(distributionEvent.args[1])) === chainAssignee &&
+          normalizeWalletAddress(String(distributionEvent.args[2])) === feeRecipient &&
+          normalizeWalletAddress(String(distributionEvent.args[3])) === normalizeWalletAddress(String(chainTask.rewardToken)) &&
+          BigInt(distributionEvent.args[4]) === rewardAmount &&
+          BigInt(distributionEvent.args[5]) === workerRewardAmount &&
+          BigInt(distributionEvent.args[6]) === platformFeeAmount;
+
+        if (!distributionMatchesTask) {
+          return res.status(400).json({ error: 'Reward distribution event does not match the on-chain escrow amounts or fee snapshot.' });
+        }
+
+        completionTxHash = transactionHash.trim();
+        finalBadgeTokenId = verified.event.args[3]?.toString() || null;
+      }
+
+      verifiedAssigneeUserId = userId;
+
+      if (existingTask.assignee && existingTask.assignee !== userId) {
+        console.warn('[Task completion sync] Repairing stale database assignee', {
+          taskId: id,
+          previousAssigneeUserId: existingTask.assignee,
+          verifiedAssigneeUserId: userId,
+          completionTxHash,
+        });
+      }
     }
 
     const completedAt = new Date();
@@ -1255,13 +1348,16 @@ app.patch('/api/tasks/:id/complete', async (req: Request, res: Response) => {
       data: {
         completed: true,
         completedAt,
+        ...(verifiedAssigneeUserId && { assignee: verifiedAssigneeUserId }),
         ...(completionTxHash && { transactionHash: completionTxHash }),
         ...(finalBadgeTokenId && { badgeTokenId: finalBadgeTokenId }),
       },
     });
 
     const totalTasks = await prisma.task.count({ where: { userId: existingTask.userId } });
-    const completedTasks = await prisma.task.count({ where: { userId: existingTask.userId, completed: true } });
+    const completedTasks = await prisma.task.count({
+      where: { userId: existingTask.userId, completed: true },
+    });
     const completionRate = totalTasks > 0 ? (completedTasks / totalTasks) * 100 : 0;
     const responseData = {
       ...task,
@@ -1273,13 +1369,20 @@ app.patch('/api/tasks/:id/complete', async (req: Request, res: Response) => {
       },
       blockchainTxHash: completionTxHash,
       badgeTokenId: finalBadgeTokenId,
+      completionSyncedFromChain: Boolean(completionTxHash),
     };
 
-    io.to(`task:${id}`).emit('task:completed', { task: responseData, completedBy: userId });
-    res.status(200).json(responseData);
+    io.to(`task:${id}`).emit('task:completed', {
+      task: responseData,
+      completedBy: userId,
+    });
+
+    return res.status(200).json(responseData);
   } catch (error: any) {
-    console.error('Complete task error:', error);
-    res.status(400).json({ error: error.message || 'Could not verify task completion' });
+    console.error('Complete task sync error:', error);
+    return res.status(400).json({
+      error: error.message || 'Could not verify task completion',
+    });
   }
 });
 
@@ -1335,10 +1438,10 @@ app.delete('/api/tasks/:id', async (req: Request, res: Response) => {
 
       const { contract } = getTaskManagerReadContract();
       const chainTask = await contract.tasks(BigInt(existingTask.blockchainTaskId));
-      if (normalizeWalletAddress(String(chainTask[1])) !== normalizeWalletAddress(String(creatorWallet))) {
+      if (normalizeWalletAddress(String(chainTask.creator)) !== normalizeWalletAddress(String(creatorWallet))) {
         return res.status(403).json({ error: 'The on-chain task creator does not match this account.' });
       }
-      if (Number(chainTask[8]) !== 3 || chainTask[13] !== true) {
+      if (Number(chainTask.status) !== 3 || chainTask.rewardReleased !== true) {
         return res.status(409).json({
           error: 'Escrow has not been refunded yet. Connect the creator wallet and cancel an open task or refund it after its deadline first.',
         });
