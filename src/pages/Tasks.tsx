@@ -106,24 +106,6 @@ const TaskActions = styled.div`
   }
 `;
 
-
-const CompletedBadge = styled.span`
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  align-self: flex-start;
-  padding: 7px 11px;
-  border: 1px solid rgba(34, 197, 94, 0.28);
-  border-radius: 999px;
-  color: #4ade80;
-  background: rgba(34, 197, 94, 0.10);
-  font-size: 11px;
-  line-height: 1.2;
-  font-weight: 700;
-  letter-spacing: 0.02em;
-`;
-
-
 const TaskDescription = styled.p`
   margin: 0 0 ${({ theme }) => theme.spacing.md} 0;
   color: ${({ theme }) => theme.colors.textLight};
@@ -460,14 +442,14 @@ const SearchIconWrapper = styled.div`
 `;
 
 const SearchInput = styled(Input)`
-  padding-left: ${({ theme }) => `calc(${theme.spacing.md} + 24px + ${theme.spacing.sm})`};
+  padding-left: ${({ theme }) => `calc(${theme.spacing.md} + ${theme.spacing.sm})`};
   width: 100%;
 `;
 
 const SearchError = styled.div`
   margin-top: ${({ theme }) => theme.spacing.sm};
   padding: ${({ theme }) => theme.spacing.sm};
-  background-color: ${({ theme }) => theme.colors.danger}20;
+  background-color: ${({ theme }) => theme.colors.danger};
   border: 1px solid ${({ theme }) => theme.colors.danger};
   border-radius: ${({ theme }) => theme.borderRadius.md};
   color: ${({ theme }) => theme.colors.danger};
@@ -1072,6 +1054,15 @@ export const Tasks = () => {
   };
 
   const handleDeleteClick = (id: string) => {
+    const task = tasks.find((item) => item.id === id);
+
+    // My Tasks contains both tasks created by this user and tasks assigned
+    // to this user. Only the creator may edit/delete/refund a task.
+    if (!user?.id || !task || task.userId !== user.id) {
+      showToast('Only the task creator can delete or refund this task.', 'error');
+      return;
+    }
+
     setDeleteConfirm({ show: true, taskId: id });
   };
 
@@ -1084,6 +1075,15 @@ export const Tasks = () => {
 
     try {
       const taskToDelete = tasks.find(task => task.id === deleteConfirm.taskId);
+
+      if (!taskToDelete) {
+        throw new Error('Task not found. Refresh My Tasks and try again.');
+      }
+
+      if (taskToDelete.userId !== user.id) {
+        throw new Error('Only the task creator can delete or refund this task.');
+      }
+
       let refundTxHash: string | null = null;
 
       // Escrow refunds must be signed by the creator's wallet. The server must
@@ -1724,12 +1724,7 @@ export const Tasks = () => {
                     ? highlightText(task.title, searchInput.trim())
                     : task.title}
                 </TaskTitle>
-                {task.completed ? (
-                  <CompletedBadge>
-                    <span aria-hidden="true">✓</span>
-                    Completed
-                  </CompletedBadge>
-                ) : (
+                {user?.id === task.userId && (
                   <TaskActions>
                     <Button size="sm" variant="outline" onClick={(e) => {
                       e.stopPropagation();
@@ -1768,7 +1763,6 @@ export const Tasks = () => {
                   <Checkbox
                     type="checkbox"
                     checked={task.completed}
-                    disabled={Boolean(task.completed && task.hasWeb3Reward)}
                     onChange={(e) => {
                       e.stopPropagation();
                       handleToggleComplete(task);

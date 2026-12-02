@@ -1426,13 +1426,17 @@ app.delete('/api/tasks/:id', async (req: Request, res: Response) => {
     });
     if (!existingTask) return res.status(404).json({ error: 'Task not found' });
 
+    // My Tasks includes both tasks created by the user and tasks assigned to
+    // the user. Assignment does not grant creator permissions: only the
+    // original creator may edit, delete, cancel, or refund the task.
+    if (existingTask.userId !== userId) {
+      return res.status(403).json({ error: 'Only the task creator can delete or refund this task.' });
+    }
+
     let refundTxHash: string | null = null;
     if (existingTask.hasWeb3Reward && existingTask.blockchainTaskId) {
       // The API only verifies final on-chain state. The creator signs cancelTask
       // or refundExpiredTask in the frontend wallet before calling this route.
-      if (existingTask.userId !== userId) {
-        return res.status(403).json({ error: 'Only the task creator can remove an escrow task.' });
-      }
       const creatorWallet = existingTask.user?.walletAddress;
       if (!creatorWallet) return res.status(400).json({ error: 'The creator account has no linked wallet.' });
 
@@ -1446,8 +1450,6 @@ app.delete('/api/tasks/:id', async (req: Request, res: Response) => {
           error: 'Escrow has not been refunded yet. Connect the creator wallet and cancel an open task or refund it after its deadline first.',
         });
       }
-    } else if (existingTask.userId !== userId && existingTask.assignee !== userId) {
-      return res.status(403).json({ error: 'You do not have permission to delete this task.' });
     }
 
     if (existingTask.attachments && existingTask.attachments.length > 0) {
