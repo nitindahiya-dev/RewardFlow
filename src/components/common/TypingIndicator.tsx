@@ -1,4 +1,3 @@
-// src/components/common/TypingIndicator.tsx
 import styled, { keyframes } from 'styled-components';
 
 const pulse = keyframes`

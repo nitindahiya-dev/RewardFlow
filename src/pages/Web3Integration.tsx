@@ -1,4 +1,3 @@
-// src/pages/Web3Integration.tsx
 import styled from 'styled-components';
 import { PageContainer, Card, CardHeader, CardBody, AppFooter, LinkIcon } from '../components/common';
 

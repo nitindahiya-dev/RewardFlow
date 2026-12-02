@@ -1,4 +1,3 @@
-// src/components/common/Button.tsx
 import styled, { keyframes } from 'styled-components';
 
 const shimmer = keyframes`

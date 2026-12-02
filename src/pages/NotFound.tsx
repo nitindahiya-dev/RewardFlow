@@ -1,4 +1,3 @@
-// src/pages/NotFound.tsx
 import { Link } from 'react-router-dom';
 import styled, { keyframes } from 'styled-components';
 import { PageContainer, Button, AppFooter } from '../components/common';

@@ -1,4 +1,3 @@
-// src/components/common/DatePicker.tsx
 import { useState, useEffect, useRef } from 'react';
 import styled from 'styled-components';
 

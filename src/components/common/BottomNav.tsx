@@ -1,4 +1,3 @@
-// src/components/common/BottomNav.tsx
 import React from 'react';
 import styled from 'styled-components';
 import { Link, useLocation } from 'react-router-dom';

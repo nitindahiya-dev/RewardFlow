@@ -1,4 +1,3 @@
-// src/components/common/AppFooter.tsx
 import {
   Footer,
   FooterContent,

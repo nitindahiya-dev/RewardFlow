@@ -1,5 +1,3 @@
-// src/services/contractService.ts
-// Ethers v6 service for the RewardFlow TaskManager escrow contract.
 import { ethers } from "ethers";
 import { resolveActiveWalletProvider, ensureSepoliaNetwork } from "../utils/wallet";
 import TaskManagerABI from "../../abis/TaskManager.json";
