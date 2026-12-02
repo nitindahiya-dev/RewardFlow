@@ -1,4 +1,3 @@
-// backend/src/utils/web3.ts
 import { ethers } from 'ethers';
 import { randomBytes } from 'crypto';
 

@@ -1,4 +1,3 @@
-// src/components/common/Input.tsx
 import styled from 'styled-components';
 
 export const Input = styled.input`

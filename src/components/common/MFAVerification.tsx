@@ -1,4 +1,3 @@
-// src/components/common/MFAVerification.tsx
 import { useState, useRef, useEffect } from 'react';
 import styled from 'styled-components';
 import { Button, Input, Card, CardHeader, CardTitle, CardBody, FormGroup, Label } from './index';

@@ -1,4 +1,3 @@
-// src/utils/wallet.ts
 import { ethers } from 'ethers';
 
 export type WalletType =

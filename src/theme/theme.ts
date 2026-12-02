@@ -1,4 +1,3 @@
-// src/theme/theme.ts
 export const theme = {
   colors: {
     primary: '#85409D',

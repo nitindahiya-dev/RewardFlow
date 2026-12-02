@@ -1,4 +1,3 @@
-// src/components/common/FormGroup.tsx
 import styled from 'styled-components';
 
 export const FormGroup = styled.div`

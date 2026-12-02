@@ -1,4 +1,3 @@
-// src/pages/TermsOfService.tsx
 import styled from 'styled-components';
 import { PageContainer, Card, CardHeader, CardTitle, CardBody, AppFooter } from '../components/common';
 

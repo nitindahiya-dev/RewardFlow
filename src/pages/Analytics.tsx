@@ -1,4 +1,3 @@
-// src/pages/Analytics.tsx
 import styled from 'styled-components';
 import { PageContainer, Card, CardHeader, CardTitle, CardBody, AppFooter, ChartIcon } from '../components/common';
 

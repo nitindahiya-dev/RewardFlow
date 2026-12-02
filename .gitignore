@@ -93,7 +93,6 @@ backend/prisma/migrations/
 
 
 config.bat
-.env
 
 /artifacts
 /dev-dist/

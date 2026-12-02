@@ -1,7 +1,3 @@
-// scripts/diagnose-claim-rpc.cjs
-// Read-only Sepolia diagnosis for TaskManager.claimTask(taskId).
-// Performs eth_call and estimateGas only. It DOES NOT broadcast a transaction.
-
 const hre = require("hardhat");
 const { ethers } = hre;
 

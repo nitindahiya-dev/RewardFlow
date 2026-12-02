@@ -1,4 +1,3 @@
-// src/components/common/Footer.tsx
 import styled from 'styled-components';
 import { Link } from 'react-router-dom';
 

@@ -1,4 +1,3 @@
-// src/pages/AIPowered.tsx
 import styled from 'styled-components';
 import { PageContainer, Card, CardHeader, CardTitle, CardBody, AppFooter, AIIcon } from '../components/common';
 

@@ -1,4 +1,3 @@
-// src/pages/Collaboration.tsx
 import styled from 'styled-components';
 import { PageContainer, Card, CardHeader, CardTitle, CardBody, AppFooter, UsersIcon } from '../components/common';
 

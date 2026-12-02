@@ -1,4 +1,3 @@
-// src/components/common/Container.tsx
 import styled from 'styled-components';
 
 export const Container = styled.div`

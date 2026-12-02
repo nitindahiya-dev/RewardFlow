@@ -1,4 +1,3 @@
-// src/pages/Support.tsx
 import styled from 'styled-components';
 import { PageContainer, Card, CardHeader, CardTitle, CardBody, Button, AppFooter, BookIcon, ChatIcon, EmailIcon, BugIcon } from '../components/common';
 import { Link } from 'react-router-dom';

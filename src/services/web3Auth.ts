@@ -1,4 +1,3 @@
-// src/services/web3Auth.ts
 import { ethers } from 'ethers';
 import {
   connectWallet,
