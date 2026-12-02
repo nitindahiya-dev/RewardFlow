@@ -871,6 +871,8 @@ app.get('/api/tasks/public', async (req: Request, res: Response) => {
       priority: task.priority,
       tags: task.tags,
       creatorName: task.user?.name || 'Anonymous',
+      creatorId: task.userId,
+      assignee: task.assignee || null,
     }));
 
     res.status(200).json(formattedTasks);
@@ -983,6 +985,20 @@ app.post('/api/tasks', async (req: Request, res: Response) => {
     const user = await prisma.user.findUnique({ where: { id: userId } });
     if (!user) return res.status(404).json({ error: 'User not found' });
 
+    // A task creator cannot assign the task to their own account or wallet.
+    if (assignee) {
+      const requestedAssignee = String(assignee).trim();
+      const isSelfUserAssignment = requestedAssignee === userId;
+      const isSelfWalletAssignment = Boolean(
+        user.walletAddress &&
+        ethers.isAddress(requestedAssignee) &&
+        normalizeWalletAddress(requestedAssignee) === normalizeWalletAddress(user.walletAddress)
+      );
+      if (isSelfUserAssignment || isSelfWalletAssignment) {
+        return res.status(400).json({ error: 'You cannot assign a task to yourself. Assign it to another worker.' });
+      }
+    }
+
     const finalHasWeb3Reward = typeof hasWeb3Reward === 'string'
       ? hasWeb3Reward === 'true' || hasWeb3Reward === '1'
       : Boolean(hasWeb3Reward);
@@ -1091,6 +1107,23 @@ app.put('/api/tasks/:id', async (req: Request, res: Response) => {
       return res.status(400).json({ error: 'Priority must be Low, Medium, or High' });
     }
 
+    if (assignee !== undefined && assignee) {
+      const creator = await prisma.user.findUnique({
+        where: { id: existingTask.userId },
+        select: { id: true, walletAddress: true },
+      });
+      const requestedAssignee = String(assignee).trim();
+      const isSelfUserAssignment = requestedAssignee === existingTask.userId;
+      const isSelfWalletAssignment = Boolean(
+        creator?.walletAddress &&
+        ethers.isAddress(requestedAssignee) &&
+        normalizeWalletAddress(requestedAssignee) === normalizeWalletAddress(creator.walletAddress)
+      );
+      if (isSelfUserAssignment || isSelfWalletAssignment) {
+        return res.status(400).json({ error: 'You cannot assign a task to yourself. Assign it to another worker.' });
+      }
+    }
+
     // Track changes for notifications
     const assigneeChanged = assignee !== undefined && assignee !== existingTask.assignee;
     const dueDateChanged = dueDate !== undefined && dueDate !== existingTask.dueDate;
@@ -1147,12 +1180,30 @@ app.post('/api/tasks/:id/claim', async (req: Request, res: Response) => {
     const existingTask = await prisma.task.findUnique({ where: { id }, include: { user: true } });
     if (!existingTask) return res.status(404).json({ error: 'Task not found' });
     if (existingTask.completed) return res.status(400).json({ error: 'Cannot claim a completed task' });
-    if (existingTask.assignee && existingTask.assignee !== userId) {
-      return res.status(400).json({ error: 'Task is already assigned to another user' });
+
+    // The original creator can never claim their own task, regardless of reward type.
+    if (existingTask.userId === userId) {
+      return res.status(403).json({ error: 'You cannot claim your own task. Another user must claim it.' });
     }
 
     const user = await prisma.user.findUnique({ where: { id: userId } });
     if (!user) return res.status(404).json({ error: 'User not found' });
+
+    // A task may be pre-assigned by user ID or wallet address.
+    const existingAssignee = existingTask.assignee ? String(existingTask.assignee) : null;
+    const alreadyAssignedToRequester = Boolean(
+      existingAssignee && (
+        existingAssignee === userId ||
+        (user.walletAddress && ethers.isAddress(existingAssignee) &&
+          normalizeWalletAddress(existingAssignee) === normalizeWalletAddress(user.walletAddress))
+      )
+    );
+    if (existingAssignee && !alreadyAssignedToRequester) {
+      return res.status(409).json({ error: 'Task is already assigned to another user.' });
+    }
+    if (alreadyAssignedToRequester && !existingTask.hasWeb3Reward) {
+      return res.status(200).json(existingTask);
+    }
 
     if (existingTask.hasWeb3Reward) {
       if (!existingTask.blockchainTaskId || !transactionHash) {
@@ -1207,7 +1258,26 @@ app.patch('/api/tasks/:id/complete', async (req: Request, res: Response) => {
     const existingTask = await prisma.task.findUnique({ where: { id } });
     if (!existingTask) return res.status(404).json({ error: 'Task not found' });
 
-    // Idempotent retry: repeated sync calls don't undo or duplicate completion.
+    // The task creator is never allowed to claim completion, including regular
+    // tasks which do not use a smart contract.
+    if (existingTask.userId === userId) {
+      return res.status(403).json({ error: 'You created this task. Only the assigned worker can complete it.' });
+    }
+
+    const completingUser = await prisma.user.findUnique({ where: { id: userId } });
+    if (!completingUser) return res.status(404).json({ error: 'User not found' });
+
+    // For regular tasks the database assignment is authoritative. For Web3
+    // tasks the wallet assignment is checked against the deployed contract below.
+    if (!existingTask.hasWeb3Reward && existingTask.assignee !== userId) {
+      return res.status(403).json({ error: 'Only the user assigned to this task can complete it. Claim the task first.' });
+    }
+
+    if (existingTask.assignee && existingTask.assignee !== userId && !existingTask.hasWeb3Reward) {
+      return res.status(403).json({ error: 'This task is assigned to another user.' });
+    }
+
+    // Idempotent retry: only the assigned worker may receive a successful retry.
     if (existingTask.completed) {
       return res.status(200).json(existingTask);
     }
@@ -1221,8 +1291,8 @@ app.patch('/api/tasks/:id/complete', async (req: Request, res: Response) => {
         return res.status(400).json({ error: 'This Web3 task has no blockchain task ID.' });
       }
 
-      const user = await prisma.user.findUnique({ where: { id: userId } });
-      if (!user?.walletAddress) {
+      const user = completingUser;
+      if (!user.walletAddress) {
         return res.status(400).json({ error: 'The completing account must have a linked wallet.' });
       }
 
@@ -1386,30 +1456,48 @@ app.patch('/api/tasks/:id/complete', async (req: Request, res: Response) => {
   }
 });
 
-// PATCH /api/tasks/:id/toggle - Toggle completion for non-Web3 tasks only
+// PATCH /api/tasks/:id/toggle - Toggle completion for regular tasks only.
+// Only the assigned worker may complete or reopen their assigned task.
 app.patch('/api/tasks/:id/toggle', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
+    const { userId } = req.body;
+
+    if (!userId) return res.status(400).json({ error: 'User ID is required' });
+
     const existingTask = await prisma.task.findUnique({ where: { id } });
     if (!existingTask) return res.status(404).json({ error: 'Task not found' });
 
-    if (!existingTask.completed) {
-      req.body.userId = req.body.userId || existingTask.userId;
-      return app._router.handle({ ...req, url: `/api/tasks/${id}/complete`, method: 'PATCH' }, res);
-    }
-
     if (existingTask.hasWeb3Reward) {
-      return res.status(409).json({ error: 'A completed Web3 escrow task cannot be uncompleted or have its payout reversed.' });
+      return res.status(409).json({ error: 'Web3 escrow completion is controlled by the smart contract and cannot be toggled.' });
     }
 
+    if (existingTask.userId === userId) {
+      return res.status(403).json({ error: 'You created this task. Only the assigned worker can change its completion status.' });
+    }
+
+    if (existingTask.assignee !== userId) {
+      return res.status(403).json({ error: 'Only the assigned worker can complete or reopen this task.' });
+    }
+
+    const nowCompleted = !existingTask.completed;
     const task = await prisma.task.update({
       where: { id },
-      data: { completed: false, completedAt: null },
+      data: {
+        completed: nowCompleted,
+        completedAt: nowCompleted ? new Date() : null,
+      },
     });
-    res.status(200).json(task);
+
+    io.to(`task:${id}`).emit(nowCompleted ? 'task:completed' : 'task:updated', {
+      task,
+      ...(nowCompleted ? { completedBy: userId } : { updatedBy: userId }),
+    });
+
+    return res.status(200).json(task);
   } catch (error: any) {
     console.error('Toggle task error:', error);
-    res.status(500).json({ error: 'Internal server error' });
+    return res.status(500).json({ error: error.message || 'Internal server error' });
   }
 });
 

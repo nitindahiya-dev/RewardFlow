@@ -1141,6 +1141,18 @@ export const Tasks = () => {
       return;
     }
 
+    // My Tasks includes both created tasks and tasks assigned to this user.
+    // The creator is never the worker, even if old data accidentally assigned
+    // the task back to the creator.
+    if (task.userId === user.id) {
+      showToast('You created this task. Only another assigned worker can complete it.', 'error');
+      return;
+    }
+    if (task.assignee !== user.id) {
+      showToast('Only the user assigned to this task can complete it.', 'error');
+      return;
+    }
+
     // CHECK: Task already completed?
     if (task.completed) {
       if (task.hasWeb3Reward) {
@@ -1759,19 +1771,31 @@ export const Tasks = () => {
                 </TagsContainer>
               )}
               <TaskMeta>
-                <CheckboxWrapper>
-                  <Checkbox
-                    type="checkbox"
-                    checked={task.completed}
-                    onChange={(e) => {
-                      e.stopPropagation();
-                      handleToggleComplete(task);
-                    }}
-                  />
-                  <CheckboxLabel completed={task.completed}>
-                    {task.completed ? 'Completed' : 'Mark as complete'}
-                  </CheckboxLabel>
-                </CheckboxWrapper>
+                {user?.id !== task.userId && user?.id === task.assignee ? (
+                  <CheckboxWrapper>
+                    <Checkbox
+                      type="checkbox"
+                      checked={task.completed}
+                      onChange={(e) => {
+                        e.stopPropagation();
+                        handleToggleComplete(task);
+                      }}
+                    />
+                    <CheckboxLabel completed={task.completed}>
+                      {task.completed ? 'Completed' : 'Mark as complete'}
+                    </CheckboxLabel>
+                  </CheckboxWrapper>
+                ) : (
+                  <CheckboxWrapper>
+                    <CheckboxLabel completed={task.completed}>
+                      {task.completed
+                        ? 'Completed'
+                        : task.userId === user?.id
+                          ? (task.assignee ? 'Assigned to a worker' : 'Waiting for a worker')
+                          : 'Assigned to another user'}
+                    </CheckboxLabel>
+                  </CheckboxWrapper>
+                )}
                 <TaskDate>Created: {task.createdAt}</TaskDate>
               </TaskMeta>
               {user?.id && (

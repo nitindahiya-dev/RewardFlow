@@ -566,6 +566,9 @@ interface PublicTask {
   priority: string;
   tags: string[];
   creatorName: string;
+  creatorId: string;
+  // For regular tasks, this is the assigned RewardFlow user ID. For legacy
+  // Web3 records it may be empty until the claim sync reaches the backend.
   // Optional fields are rendered only when the API provides them.
   transactionHash?: string | null;
   assignee?: string | null;
@@ -577,45 +580,86 @@ export const PublicTasks = () => {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [claimingTaskId, setClaimingTaskId] = useState<string | null>(null);
-  const [claimedTasks, setClaimedTasks] = useState<Set<string>>(new Set()); // Track claimed tasks by task ID
+  const [claimStates, setClaimStates] = useState<Record<string, 'own' | 'open' | 'mine' | 'other'>>({});
   const [selectedTask, setSelectedTask] = useState<PublicTask | null>(null);
   
   const { isAuthenticated, user } = useAppSelector((state) => state.auth);
   const navigate = useNavigate();
   const { showToast } = useToast();
 
-  // Check task claim status from blockchain
-  const checkTaskClaimStatus = async (task: PublicTask) => {
-    if (!task.hasWeb3Reward || !task.blockchainTaskId) {
-      // For non-Web3 tasks, assignee information is handled by the backend.
-      return false;
+  // Determine who may act on a task. For non-Web3 tasks the backend's
+  // creatorId/assignee fields are authoritative. For Web3 tasks, fall back to
+  // the contract when the database claim sync has not populated assignee yet.
+  const checkTaskClaimStatus = async (
+    task: PublicTask
+  ): Promise<'own' | 'open' | 'mine' | 'other'> => {
+    if (isAuthenticated && user?.id && task.creatorId === user.id) {
+      return 'own';
     }
 
-    // Public visitors do not need a wallet connection to browse tasks. Only
-    // query per-wallet escrow state when an authenticated wallet is available.
-    const expectedWalletAddress = (user as any)?.walletAddress as string | undefined;
-    if (!isAuthenticated || !expectedWalletAddress) return false;
+    const walletAddress = (user as any)?.walletAddress as string | undefined;
+    const assignedToCurrentUser = Boolean(
+      user?.id && task.assignee && (
+        task.assignee === user.id ||
+        (walletAddress && ethers.isAddress(task.assignee) &&
+          ethers.getAddress(task.assignee) === ethers.getAddress(walletAddress))
+      )
+    );
+
+    if (assignedToCurrentUser) return 'mine';
+    if (task.assignee) return 'other';
+
+    if (!task.hasWeb3Reward || !task.blockchainTaskId) {
+      return 'open';
+    }
+
+    // Visitors without a connected wallet can browse, but cannot determine
+    // which account owns an existing on-chain assignment.
+    if (!isAuthenticated || !walletAddress) return 'open';
 
     try {
-      await contractService.connect(expectedWalletAddress);
-      const blockchainTaskId = typeof task.blockchainTaskId === 'string' 
-        ? parseInt(task.blockchainTaskId) 
-        : task.blockchainTaskId;
-      
-      if (isNaN(blockchainTaskId) || blockchainTaskId <= 0) {
-        return false;
-      }
+      await contractService.connect(walletAddress);
+      const blockchainTaskId = Number(task.blockchainTaskId);
+      if (!Number.isSafeInteger(blockchainTaskId) || blockchainTaskId <= 0) return 'other';
 
       const blockchainTask = await contractService.getTask(blockchainTaskId);
       const status = Number(blockchainTask.status);
-      const assignee = blockchainTask.assignee;
-      
-      // Task is claimed if status is Assigned (1) or has an assignee
-      return status === 1 || (assignee && assignee !== ethers.ZeroAddress);
+      const assignee = String(blockchainTask.assignee || ethers.ZeroAddress);
+
+      if (status === 0 && assignee === ethers.ZeroAddress) return 'open';
+      if (status === 1 && assignee !== ethers.ZeroAddress) {
+        return ethers.getAddress(assignee) === ethers.getAddress(walletAddress) ? 'mine' : 'other';
+      }
+      return 'other';
     } catch (error) {
       console.warn('Could not check blockchain task status:', error);
-      return false;
+      // Fail closed for an escrow task if its current claim status cannot be
+      // verified. This prevents the UI from inviting duplicate claims.
+      return 'other';
     }
+  };
+
+  const refreshTaskClaimStates = async (taskList: PublicTask[]) => {
+    const next: Record<string, 'own' | 'open' | 'mine' | 'other'> = {};
+    for (const task of taskList) {
+      next[task.id] = await checkTaskClaimStatus(task);
+    }
+    setClaimStates(next);
+  };
+
+  const getTaskActionState = (task: PublicTask): 'own' | 'open' | 'mine' | 'other' | 'login' => {
+    if (!isAuthenticated || !user?.id) return 'login';
+    if (task.creatorId === user.id) return 'own';
+
+    const walletAddress = (user as any)?.walletAddress as string | undefined;
+    if (task.assignee) {
+      if (task.assignee === user.id) return 'mine';
+      if (walletAddress && ethers.isAddress(task.assignee) &&
+          ethers.getAddress(task.assignee) === ethers.getAddress(walletAddress)) return 'mine';
+      return 'other';
+    }
+
+    return claimStates[task.id] || (task.hasWeb3Reward ? 'other' : 'open');
   };
 
   // Fetch public tasks and check claim status
@@ -633,15 +677,7 @@ export const PublicTasks = () => {
         const data = await response.json();
         setTasks(data);
 
-        // Check claim status for all tasks
-        const claimedSet = new Set<string>();
-        for (const task of data) {
-          const isClaimed = await checkTaskClaimStatus(task);
-          if (isClaimed) {
-            claimedSet.add(task.id);
-          }
-        }
-        setClaimedTasks(claimedSet);
+        await refreshTaskClaimStates(data);
       } catch (err: any) {
         setError(err.message || 'Failed to load tasks');
         showToast('Failed to load tasks', 'error');
@@ -651,7 +687,7 @@ export const PublicTasks = () => {
     };
 
     fetchPublicTasks();
-  }, [showToast]);
+  }, [showToast, user?.id, isAuthenticated, (user as any)?.walletAddress]);
 
   useEffect(() => {
     if (!selectedTask) return;
@@ -723,6 +759,21 @@ export const PublicTasks = () => {
       return;
     }
 
+    if (task.creatorId === user.id) {
+      showToast('You created this task. Another user must claim it.', 'error');
+      return;
+    }
+
+    const taskActionState = getTaskActionState(task);
+    if (taskActionState === 'mine') {
+      showToast('You have already claimed this task.', 'info');
+      return;
+    }
+    if (taskActionState !== 'open') {
+      showToast('This task is not available for claiming.', 'warning');
+      return;
+    }
+
     try {
       setClaimingTaskId(task.id);
 
@@ -783,8 +834,8 @@ export const PublicTasks = () => {
           
           showToast('Task claimed successfully on blockchain!', 'success');
           
-          // Mark task as claimed
-          setClaimedTasks(prev => new Set(prev).add(task.id));
+          // Mark the task as assigned to the connected worker locally.
+          setClaimStates((previous) => ({ ...previous, [task.id]: 'mine' }));
           
           // Also update backend
           const backendResponse = await fetch(API_ENDPOINTS.TASKS.CLAIM(task.id), {
@@ -813,15 +864,7 @@ export const PublicTasks = () => {
           if (response.ok) {
             const data = await response.json();
             setTasks(data);
-            // Update claimed status
-            const claimedSet = new Set<string>();
-            for (const t of data) {
-              const isClaimed = await checkTaskClaimStatus(t);
-              if (isClaimed) {
-                claimedSet.add(t.id);
-              }
-            }
-            setClaimedTasks(claimedSet);
+            await refreshTaskClaimStates(data);
           }
         } catch (contractError: any) {
           console.error('Contract claim error:', contractError);
@@ -850,14 +893,16 @@ export const PublicTasks = () => {
           }
         }
 
-        const result = await response.json();
+        await response.json();
         showToast('Task claimed successfully!', 'success');
-        
-        // Refresh tasks
+        setClaimStates((previous) => ({ ...previous, [task.id]: 'mine' }));
+
+        // Refresh tasks and assignment state.
         const response2 = await fetch(API_ENDPOINTS.TASKS.PUBLIC);
         if (response2.ok) {
           const data = await response2.json();
           setTasks(data);
+          await refreshTaskClaimStates(data);
         }
       }
     } catch (err: any) {
@@ -877,6 +922,16 @@ export const PublicTasks = () => {
 
     if (!user?.id) {
       showToast('User information not available', 'error');
+      return;
+    }
+
+    if (task.creatorId === user.id) {
+      showToast('You created this task. Only another assigned worker can complete it.', 'error');
+      return;
+    }
+
+    if (getTaskActionState(task) !== 'mine') {
+      showToast('Only the user assigned to this task can complete it. Claim the task first.', 'error');
       return;
     }
 
@@ -910,28 +965,7 @@ export const PublicTasks = () => {
             return;
           }
           if (blockchainStatus === 2) {
-            // The chain may already be complete while the previous API sync
-            // failed. Backend discovers/verifies the existing event; no new tx.
-            const syncResponse = await fetch(API_ENDPOINTS.TASKS.COMPLETE(task.id), {
-              method: 'PATCH',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ userId: user.id }),
-            });
-
-            if (!syncResponse.ok) {
-              const contentType = syncResponse.headers.get('content-type');
-              const syncError = contentType?.includes('application/json')
-                ? await syncResponse.json()
-                : null;
-              throw new Error(syncError?.error || 'Could not synchronize the completed blockchain task.');
-            }
-
-            const refreshed = await fetch(API_ENDPOINTS.TASKS.PUBLIC);
-            if (refreshed.ok) {
-              setTasks(await refreshed.json());
-            }
-            setSelectedTask(null);
-            showToast('On-chain completion verified. RewardFlow task record synchronized.', 'success');
+            showToast('This task has already been completed on the blockchain.', 'info');
             return;
           }
           if (blockchainStatus === 3) {
@@ -992,8 +1026,8 @@ export const PublicTasks = () => {
           if (response.ok) {
             const data = await response.json();
             setTasks(data);
+            await refreshTaskClaimStates(data);
           }
-          setSelectedTask(null);
         } catch (contractError: any) {
           console.error('Contract complete error:', contractError);
           showToast(`Failed to complete task: ${contractError.message}`, 'error');
@@ -1021,14 +1055,15 @@ export const PublicTasks = () => {
           }
         }
 
-        const result = await response.json();
+        await response.json();
         showToast('Task completed successfully!', 'success');
         
-        // Refresh tasks
+        // Refresh tasks and their claim states.
         const response2 = await fetch(API_ENDPOINTS.TASKS.PUBLIC);
         if (response2.ok) {
           const data = await response2.json();
           setTasks(data);
+          await refreshTaskClaimStates(data);
         }
       }
     } catch (err: any) {
@@ -1130,7 +1165,7 @@ export const PublicTasks = () => {
               </CreatorInfo>
 
               <TaskActions onClick={(e) => e.stopPropagation()}>
-                {!isAuthenticated ? (
+                {getTaskActionState(task) === 'login' ? (
                   <Button
                     fullWidth
                     variant="primary"
@@ -1139,28 +1174,27 @@ export const PublicTasks = () => {
                       navigate('/login', { state: { from: { pathname: '/tasks' } } });
                     }}
                   >
-                    Login to Complete
+                    Login to continue
                   </Button>
+                ) : getTaskActionState(task) === 'own' ? (
+                  <Button variant="outline" disabled>Your task</Button>
+                ) : getTaskActionState(task) === 'mine' ? (
+                  <Button
+                    variant="secondary"
+                    onClick={() => handleCompleteTask(task)}
+                  >
+                    Complete task
+                  </Button>
+                ) : getTaskActionState(task) === 'other' ? (
+                  <Button variant="outline" disabled>Already assigned</Button>
                 ) : (
-                  <>
-                    <Button
-                      variant="outline"
-                      onClick={() => handleClaimTask(task)}
-                      disabled={claimingTaskId === task.id || claimedTasks.has(task.id)}
-                    >
-                      {claimingTaskId === task.id 
-                        ? 'Claiming...' 
-                        : claimedTasks.has(task.id) 
-                        ? 'Task Claimed' 
-                        : 'Claim Task'}
-                    </Button>
-                    <Button
-                      variant="secondary"
-                      onClick={() => handleCompleteTask(task)}
-                    >
-                      Complete
-                    </Button>
-                  </>
+                  <Button
+                    variant="outline"
+                    onClick={() => handleClaimTask(task)}
+                    disabled={claimingTaskId === task.id}
+                  >
+                    {claimingTaskId === task.id ? 'Claiming...' : 'Claim task'}
+                  </Button>
                 )}
               </TaskActions>
             </TaskCard>
@@ -1242,9 +1276,13 @@ export const PublicTasks = () => {
                     <DetailValue>
                       {selectedTask.completed
                         ? 'Completed'
-                        : claimedTasks.has(selectedTask.id)
-                          ? 'Claimed'
-                          : 'Available'}
+                        : getTaskActionState(selectedTask) === 'own'
+                          ? 'Your task'
+                          : getTaskActionState(selectedTask) === 'mine'
+                            ? 'Assigned to you'
+                            : getTaskActionState(selectedTask) === 'other'
+                              ? 'Already assigned'
+                              : 'Available'}
                     </DetailValue>
                   </DetailItem>
                   <DetailItem>
@@ -1328,7 +1366,7 @@ export const PublicTasks = () => {
             </DetailsBody>
 
             <DetailsFooter>
-              {!isAuthenticated ? (
+              {getTaskActionState(selectedTask) === 'login' ? (
                 <DetailsFooterButton
                   onClick={() => {
                     setSelectedTask(null);
@@ -1337,26 +1375,25 @@ export const PublicTasks = () => {
                 >
                   Login to claim
                 </DetailsFooterButton>
+              ) : getTaskActionState(selectedTask) === 'own' ? (
+                <DetailsFooterButton variant="outline" disabled>Your task</DetailsFooterButton>
+              ) : getTaskActionState(selectedTask) === 'mine' ? (
+                <DetailsFooterButton
+                  variant="secondary"
+                  onClick={() => void handleCompleteTask(selectedTask)}
+                >
+                  Complete task
+                </DetailsFooterButton>
+              ) : getTaskActionState(selectedTask) === 'other' ? (
+                <DetailsFooterButton variant="outline" disabled>Already assigned</DetailsFooterButton>
               ) : (
-                <>
-                  <DetailsFooterButton
-                    variant="outline"
-                    onClick={() => void handleClaimTask(selectedTask)}
-                    disabled={claimingTaskId === selectedTask.id || claimedTasks.has(selectedTask.id)}
-                  >
-                    {claimingTaskId === selectedTask.id
-                      ? 'Claiming…'
-                      : claimedTasks.has(selectedTask.id)
-                        ? 'Already claimed'
-                        : 'Claim task'}
-                  </DetailsFooterButton>
-                  <DetailsFooterButton
-                    variant="secondary"
-                    onClick={() => void handleCompleteTask(selectedTask)}
-                  >
-                    Complete task
-                  </DetailsFooterButton>
-                </>
+                <DetailsFooterButton
+                  variant="outline"
+                  onClick={() => void handleClaimTask(selectedTask)}
+                  disabled={claimingTaskId === selectedTask.id}
+                >
+                  {claimingTaskId === selectedTask.id ? 'Claiming…' : 'Claim task'}
+                </DetailsFooterButton>
               )}
             </DetailsFooter>
           </DetailsDialog>

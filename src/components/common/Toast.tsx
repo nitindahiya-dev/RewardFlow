@@ -1,6 +1,14 @@
 // src/components/common/Toast.tsx
-import React, { createContext, useContext, useState, useCallback, ReactNode } from 'react';
-import styled, { keyframes } from 'styled-components';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  ReactNode,
+} from 'react';
+import styled, { css, keyframes } from 'styled-components';
 import { ConfettiIcon, TrophyIcon, StarIcon, PartyIcon } from './Icons';
 
 export type ToastType = 'success' | 'error' | 'info' | 'warning';
@@ -9,6 +17,7 @@ interface Toast {
   id: string;
   message: string;
   type: ToastType;
+  isExiting: boolean;
 }
 
 interface ToastContextType {
@@ -17,254 +26,445 @@ interface ToastContextType {
 
 const ToastContext = createContext<ToastContextType | undefined>(undefined);
 
+const TOAST_DURATION = 4500;
+const EXIT_DURATION = 260;
+const MAX_VISIBLE_TOASTS = 4;
+
 export const useToast = () => {
   const context = useContext(ToastContext);
+
   if (!context) {
     throw new Error('useToast must be used within ToastProvider');
   }
+
   return context;
 };
 
-const slideIn = keyframes`
+const enter = keyframes`
   from {
-    transform: translateX(100%);
     opacity: 0;
+    transform: translate3d(22px, -4px, 0) scale(0.98);
   }
   to {
-    transform: translateX(0);
     opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
   }
 `;
 
-const slideOut = keyframes`
+const exit = keyframes`
   from {
-    transform: translateX(0);
     opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+    max-height: 180px;
+    margin-bottom: 0;
   }
   to {
-    transform: translateX(100%);
     opacity: 0;
+    transform: translate3d(18px, -2px, 0) scale(0.98);
+    max-height: 0;
+    margin-bottom: -10px;
   }
 `;
+
+const progress = keyframes`
+  from { transform: scaleX(1); }
+  to { transform: scaleX(0); }
+`;
+
+const getAccent = (type: ToastType, theme: any) => {
+  switch (type) {
+    case 'success':
+      return theme.colors.success;
+    case 'error':
+      return theme.colors.danger;
+    case 'warning':
+      return theme.colors.warning;
+    default:
+      return theme.colors.primary;
+  }
+};
+
+const getSoftAccent = (type: ToastType) => {
+  switch (type) {
+    case 'success':
+      return 'rgba(34, 197, 94, 0.12)';
+    case 'error':
+      return 'rgba(239, 68, 68, 0.12)';
+    case 'warning':
+      return 'rgba(245, 158, 11, 0.13)';
+    default:
+      return 'rgba(168, 85, 247, 0.13)';
+  }
+};
 
 const ToastContainer = styled.div`
   position: fixed;
-  top: ${({ theme }) => theme.spacing.xl};
-  right: ${({ theme }) => theme.spacing.xl};
+  top: max(18px, env(safe-area-inset-top));
+  right: max(18px, env(safe-area-inset-right));
   z-index: 10000;
   display: flex;
   flex-direction: column;
-  gap: ${({ theme }) => theme.spacing.sm};
+  align-items: flex-end;
+  gap: 10px;
+  width: min(420px, calc(100vw - 36px));
   pointer-events: none;
+
+  @media (max-width: 520px) {
+    top: max(12px, env(safe-area-inset-top));
+    right: 12px;
+    left: 12px;
+    width: auto;
+    align-items: stretch;
+  }
 `;
 
-const ToastItem = styled.div<{ $type: ToastType; $isExiting: boolean }>`
-  background: linear-gradient(
-    135deg,
-    ${({ theme }) => theme.colors.surface} 0%,
-    ${({ theme }) => theme.colors.surfaceLight} 100%
-  );
-  border-radius: ${({ theme }) => theme.borderRadius.md};
-  padding: ${({ theme }) => theme.spacing.md} ${({ theme }) => theme.spacing.lg};
-  box-shadow: ${({ theme }) => theme.shadows.lg};
-  border: 1px solid ${({ theme }) => theme.colors.border};
-  backdrop-filter: blur(10px);
-  min-width: 300px;
-  max-width: 400px;
-  pointer-events: auto;
+const ToastItem = styled.div<{
+  $type: ToastType;
+  $isExiting: boolean;
+}>`
   position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 15px 14px 17px;
   overflow: hidden;
-  animation: ${({ $isExiting }) => ($isExiting ? slideOut : slideIn)} 0.3s ease-out;
-  
-  &::before {
-    content: '';
-    position: absolute;
-    top: 0;
-    left: 0;
-    right: 0;
-    height: 3px;
-    background: ${({ $type, theme }) => {
-      switch ($type) {
-        case 'success':
-          return theme.gradients.secondary;
-        case 'error':
-          return `linear-gradient(135deg, ${theme.colors.danger} 0%, ${theme.colors.dangerDark} 100%)`;
-        case 'warning':
-          return `linear-gradient(135deg, ${theme.colors.warning} 0%, #D97706 100%)`;
-        default:
-          return theme.gradients.primary;
-      }
-    }};
+  pointer-events: auto;
+  border: 1px solid ${({ $type, theme }) => `${getAccent($type, theme)}80`};
+  border-radius: 14px;
+  background:
+    linear-gradient(135deg, rgba(255, 255, 255, 0.035), transparent 58%),
+    ${({ theme }) => theme.colors.surface};
+  box-shadow:
+    0 18px 48px rgba(0, 0, 0, 0.34),
+    0 4px 14px rgba(0, 0, 0, 0.18),
+    0 0 0 1px rgba(255, 255, 255, 0.025);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  animation: ${({ $isExiting }) => ($isExiting ? exit : enter)} ${EXIT_DURATION}ms ease both;
+
+  &:focus-within {
+    outline: 2px solid ${({ $type, theme }) => getAccent($type, theme)};
+    outline-offset: 3px;
   }
 
-  ${({ $type, theme }) => {
-    switch ($type) {
-      case 'success':
-        return `
-          border-color: ${theme.colors.success};
-          box-shadow: ${theme.shadows.glowSecondary};
-        `;
-      case 'error':
-        return `
-          border-color: ${theme.colors.danger};
-          box-shadow: 0 10px 30px rgba(239, 68, 68, 0.3), 0 0 0 1px rgba(239, 68, 68, 0.15);
-        `;
-      case 'warning':
-        return `
-          border-color: ${theme.colors.warning};
-          box-shadow: 0 10px 30px rgba(245, 158, 11, 0.3), 0 0 0 1px rgba(245, 158, 11, 0.15);
-        `;
-      default:
-        return `
-          border-color: ${theme.colors.primary};
-          box-shadow: ${theme.shadows.glow};
-        `;
-    }
-  }}
+  @media (prefers-reduced-motion: reduce) {
+    animation-duration: 1ms;
+  }
+`;
+
+const IconFrame = styled.div<{ $type: ToastType }>`
+  display: grid;
+  place-items: center;
+  flex: 0 0 36px;
+  width: 36px;
+  height: 36px;
+  margin-top: 1px;
+  border-radius: 11px;
+  color: ${({ $type, theme }) => getAccent($type, theme)};
+  background: ${({ $type }) => getSoftAccent($type)};
+
+  svg {
+    display: block;
+    width: 19px;
+    height: 19px;
+  }
+`;
+
+const ToastContent = styled.div`
+  flex: 1;
+  min-width: 0;
+  padding: 1px 4px 0 0;
+`;
+
+const ToastHeading = styled.div<{ $type: ToastType }>`
+  margin: 0 0 3px;
+  color: ${({ $type, theme }) => getAccent($type, theme)};
+  font-size: 12px;
+  font-weight: 750;
+  line-height: 1.35;
+  letter-spacing: 0.025em;
 `;
 
 const ToastMessage = styled.div`
   color: ${({ theme }) => theme.colors.text};
-  font-size: ${({ theme }) => theme.fontSize.md};
+  font-size: 13px;
   font-weight: ${({ theme }) => theme.fontWeight.medium};
-  margin: 0;
-  line-height: 1.5;
-  display: flex;
-  align-items: center;
-  gap: ${({ theme }) => theme.spacing.sm};
-  flex-wrap: wrap;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+`;
+
+const CloseButton = styled.button`
+  display: grid;
+  place-items: center;
+  flex: 0 0 28px;
+  width: 28px;
+  height: 28px;
+  margin: -3px -3px 0 0;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  color: ${({ theme }) => theme.colors.textSecondary};
+  background: transparent;
+  cursor: pointer;
+  transition: color 140ms ease, background 140ms ease;
+
+  &:hover {
+    color: ${({ theme }) => theme.colors.text};
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  &:focus-visible {
+    outline: 2px solid ${({ theme }) => theme.colors.primary};
+    outline-offset: 2px;
+  }
+
+  svg {
+    width: 15px;
+    height: 15px;
+  }
+`;
+
+const ProgressTrack = styled.div<{ $type: ToastType; $isExiting: boolean }>`
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 3px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.055);
+  opacity: ${({ $isExiting }) => ($isExiting ? 0 : 1)};
+
+  &::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    transform-origin: left center;
+    background: ${({ $type, theme }) => getAccent($type, theme)};
+    animation: ${({ $isExiting }) => ($isExiting ? 'none' : css`${progress} ${TOAST_DURATION}ms linear forwards`)};
+  }
 `;
 
 const CelebrationIcons = styled.div`
   display: inline-flex;
   align-items: center;
-  gap: ${({ theme }) => theme.spacing.xs};
-  margin: 0 ${({ theme }) => theme.spacing.xs};
-  
+  gap: 5px;
+  margin: 0 5px;
+  vertical-align: middle;
+
   svg {
-    animation: bounce 0.6s ease-in-out;
+    width: 18px;
+    height: 18px;
+    animation: celebrationBounce 650ms ease-in-out;
   }
-  
-  @keyframes bounce {
-    0%, 100% {
-      transform: translateY(0);
-    }
-    50% {
-      transform: translateY(-8px);
-    }
+
+  @keyframes celebrationBounce {
+    0%, 100% { transform: translateY(0); }
+    50% { transform: translateY(-4px); }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    svg { animation: none; }
   }
 `;
 
-const ToastIcon = styled.span<{ $type: ToastType }>`
-  font-size: ${({ theme }) => theme.fontSize.xl};
-  ${({ $type, theme }) => {
-    switch ($type) {
-      case 'success':
-        return `color: ${theme.colors.success};`;
-      case 'error':
-        return `color: ${theme.colors.danger};`;
-      case 'warning':
-        return `color: ${theme.colors.warning};`;
-      default:
-        return `color: ${theme.colors.primary};`;
-    }
-  }}
-`;
+const StatusIcon: React.FC<{ type: ToastType }> = ({ type }) => {
+  const common = {
+    viewBox: '0 0 24 24',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.9,
+    strokeLinecap: 'round' as const,
+    strokeLinejoin: 'round' as const,
+    'aria-hidden': true as const,
+  };
+
+  switch (type) {
+    case 'success':
+      return (
+        <svg {...common}>
+          <circle cx="12" cy="12" r="9" />
+          <path d="m8 12.2 2.6 2.6L16.5 9" />
+        </svg>
+      );
+    case 'error':
+      return (
+        <svg {...common}>
+          <circle cx="12" cy="12" r="9" />
+          <path d="m9 9 6 6M15 9l-6 6" />
+        </svg>
+      );
+    case 'warning':
+      return (
+        <svg {...common}>
+          <path d="M10.3 4.8 2.9 17.5A1.7 1.7 0 0 0 4.4 20h15.2a1.7 1.7 0 0 0 1.5-2.5L13.7 4.8a2 2 0 0 0-3.4 0Z" />
+          <path d="M12 9v4.5M12 17h.01" />
+        </svg>
+      );
+    default:
+      return (
+        <svg {...common}>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 10.8v5M12 7.7h.01" />
+        </svg>
+      );
+  }
+};
+
+const CloseIcon = () => (
+  <svg
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.8"
+    strokeLinecap="round"
+    aria-hidden="true"
+  >
+    <path d="m7 7 10 10M17 7 7 17" />
+  </svg>
+);
+
+const getToastTitle = (type: ToastType) => {
+  switch (type) {
+    case 'success':
+      return 'Success';
+    case 'error':
+      return 'Something went wrong';
+    case 'warning':
+      return 'Attention';
+    default:
+      return 'Notification';
+  }
+};
 
 export const ToastProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const exitTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+
+  const dismissToast = useCallback((id: string) => {
+    const autoTimer = timersRef.current.get(id);
+    if (autoTimer) {
+      clearTimeout(autoTimer);
+      timersRef.current.delete(id);
+    }
+
+    setToasts((current) =>
+      current.map((toast) =>
+        toast.id === id ? { ...toast, isExiting: true } : toast
+      )
+    );
+
+    const existingExitTimer = exitTimersRef.current.get(id);
+    if (existingExitTimer) clearTimeout(existingExitTimer);
+
+    const exitTimer = setTimeout(() => {
+      setToasts((current) => current.filter((toast) => toast.id !== id));
+      exitTimersRef.current.delete(id);
+    }, EXIT_DURATION);
+
+    exitTimersRef.current.set(id, exitTimer);
+  }, []);
 
   const showToast = useCallback((message: string, type: ToastType = 'info') => {
-    const id = Math.random().toString(36).substring(7);
-    const newToast: Toast = { id, message, type };
-    
-    setToasts((prev) => [...prev, newToast]);
+    const id =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
-    // Auto remove after 4 seconds
-    setTimeout(() => {
-      setToasts((prev) => {
-        const toastIndex = prev.findIndex((t) => t.id === id);
-        if (toastIndex === -1) return prev;
-        
-        // Trigger exit animation
-        const updated = [...prev];
-        updated[toastIndex] = { ...updated[toastIndex], id: id + '-exiting' };
-        return updated;
-      });
+    const newToast: Toast = {
+      id,
+      message,
+      type,
+      isExiting: false,
+    };
 
-      setTimeout(() => {
-        setToasts((prev) => prev.filter((t) => t.id !== id && t.id !== id + '-exiting'));
-      }, 300);
-    }, 4000);
+    setToasts((current) => [...current, newToast].slice(-MAX_VISIBLE_TOASTS));
+
+    const timer = setTimeout(() => dismissToast(id), TOAST_DURATION);
+    timersRef.current.set(id, timer);
+  }, [dismissToast]);
+
+  useEffect(() => {
+    const autoTimers = timersRef.current;
+    const exitTimers = exitTimersRef.current;
+
+    return () => {
+      autoTimers.forEach(clearTimeout);
+      exitTimers.forEach(clearTimeout);
+      autoTimers.clear();
+      exitTimers.clear();
+    };
   }, []);
 
-  const removeToast = useCallback((id: string) => {
-    setToasts((prev) => {
-      const toast = prev.find((t) => t.id === id);
-      if (!toast) return prev;
-      
-      const updated = [...prev];
-      const index = updated.findIndex((t) => t.id === id);
-      updated[index] = { ...updated[index], id: id + '-exiting' };
-      return updated;
-    });
-
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id && t.id !== id + '-exiting'));
-    }, 300);
-  }, []);
-
-  const getIcon = (type: ToastType) => {
-    switch (type) {
-      case 'success':
-        return '✓';
-      case 'error':
-        return '✕';
-      case 'warning':
-        return '⚠';
-      default:
-        return 'ℹ';
+  const renderMessage = (message: string) => {
+    if (message.includes('All tasks completed')) {
+      return (
+        <>
+          <CelebrationIcons>
+            <ConfettiIcon size={18} color="#FFD700" />
+            <TrophyIcon size={18} color="#FFD700" />
+          </CelebrationIcons>
+          {message}
+          <CelebrationIcons>
+            <StarIcon size={17} color="#FFD700" />
+            <PartyIcon size={17} color="#FF6B6B" />
+          </CelebrationIcons>
+        </>
+      );
     }
+
+    if (message.includes('badge minted')) {
+      return (
+        <>
+          {message}
+          <StarIcon size={17} color="#FFD700" />
+        </>
+      );
+    }
+
+    return message;
   };
 
   return (
     <ToastContext.Provider value={{ showToast }}>
       {children}
-      <ToastContainer>
+
+      <ToastContainer aria-live="polite" aria-relevant="additions text">
         {toasts.map((toast) => (
           <ToastItem
             key={toast.id}
             $type={toast.type}
-            $isExiting={toast.id.includes('-exiting')}
-            onClick={() => removeToast(toast.id.replace('-exiting', ''))}
+            $isExiting={toast.isExiting}
+            role={toast.type === 'error' ? 'alert' : 'status'}
+            aria-atomic="true"
           >
-            <ToastMessage>
-              <ToastIcon $type={toast.type}>{getIcon(toast.type)}</ToastIcon>
-              {toast.message.includes('All tasks completed') ? (
-                <>
-                  <CelebrationIcons>
-                    <ConfettiIcon size={20} color="#FFD700" />
-                    <TrophyIcon size={20} color="#FFD700" />
-                  </CelebrationIcons>
-                  {toast.message}
-                  <CelebrationIcons>
-                    <StarIcon size={20} color="#FFD700" />
-                    <PartyIcon size={20} color="#FF6B6B" />
-                  </CelebrationIcons>
-                </>
-              ) : toast.message.includes('badge minted') ? (
-                <>
-                  {toast.message}
-                  <StarIcon size={18} color="#FFD700" />
-                </>
-              ) : (
-                toast.message
-              )}
-            </ToastMessage>
+            <IconFrame $type={toast.type}>
+              <StatusIcon type={toast.type} />
+            </IconFrame>
+
+            <ToastContent>
+              <ToastHeading $type={toast.type}>
+                {getToastTitle(toast.type)}
+              </ToastHeading>
+              <ToastMessage>{renderMessage(toast.message)}</ToastMessage>
+            </ToastContent>
+
+            <CloseButton
+              type="button"
+              aria-label="Dismiss notification"
+              onClick={() => dismissToast(toast.id)}
+            >
+              <CloseIcon />
+            </CloseButton>
+
+            <ProgressTrack $type={toast.type} $isExiting={toast.isExiting} />
           </ToastItem>
         ))}
       </ToastContainer>
     </ToastContext.Provider>
   );
 };
-
